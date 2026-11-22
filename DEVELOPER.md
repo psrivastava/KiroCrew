@@ -495,6 +495,9 @@ red.
 | CI | Its `Await Fast Gate` and `Coverage Gate` jobs fail closed when the test jobs are skipped, which they are with Fast Gate off |
 | Main Ratchet Audit | Same ratchet as Fast Gate, run on `main` (expected to fail the same way; its logs were not read) |
 | Deploy Site (GitHub Pages) | `pages.yml` builds `site/` and deploys `site/dist` with `actions/deploy-pages`. Pages is not enabled on the fork, so it 404s. The fork does not publish the site |
+| Nightly Build | Scheduled daily; failed 6+ days running. The `Platform Tests / Backend Tests (macOS)` shards hit `test_ci_linux_packaging_filter.py::test_every_module_the_listed_entries_load_triggers_the_lane` (the `ci.yml` linux_packaging filter does not cover `website/electron/ccrew-identity.js`) and a macOS peer-identity canary that is skipped or not collected. Both are upstream test/CI mismatches, and `ci.yml` is off on the fork |
+| OTA Update Test (macOS) | Scheduled daily; failed 6+ days running. All four matrix jobs fail at "Assert the bundle actually swapped": the installed bundle never reports the new version within the polling window (150 x 2 s) on the hosted macOS runner |
+| Add Contributor | Scheduled daily; failed 6+ days running. "Hand the branch to a human when Actions may not open the PR" and "Surface failure as an issue" fail because the fork's Actions cannot open PRs |
 
 **Left enabled:** the `Fork …` variants (Fork UX Review, Fork Security Scope Review, Fork Opus 5.5 Review, …), which are upstream's fork-aware counterparts, plus the checks below that run on GitHub-hosted runners: PR Policy,
 PR Hygiene, Dependency License Gate, Crew Image Build, Denial Differential,
