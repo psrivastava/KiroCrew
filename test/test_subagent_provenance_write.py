@@ -117,7 +117,7 @@ async def test_provenance_written_once_before_the_spawn_event() -> None:
     writes = [kw for tag, kw in trace if tag == "update_state"]
     prov_writes = [kw for kw in writes if "requested_model" in kw or "resolved_model" in kw]
     # Exactly one provenance write on this path (the empty stream never reaches
-    # the CC first-chunk refinement, which only fills a still-empty value).
+    # the first-chunk re-read of the served model).
     assert len(prov_writes) == 1, f"expected one provenance write, got {prov_writes}"
     assert prov_writes[0]["requested_model"] == "model-req"
     assert prov_writes[0]["resolved_model"] == "model-served"
@@ -1602,7 +1602,7 @@ def test_no_on_loop_update_state_inside_a_coroutine() -> None:
 
     Only the innermost enclosing frame counts, so a sync helper nested in a coroutine (run on
     a worker thread) is not an offender. ``_promote_conversation_impl`` is a sync ``def`` that
-    stays on the loop by design: its busy check, promotion and admission commit with no await.
+    stays on the loop by design: the busy check and the ``keep=True`` write commit with no await.
     """
     import ast
     from pathlib import Path

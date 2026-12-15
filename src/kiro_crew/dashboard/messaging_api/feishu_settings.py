@@ -106,6 +106,12 @@ def _is_valid_feishu_id(v: str, prefix: str) -> bool:
 
 async def api_feishu_config_get(request: web.Request) -> web.Response:
     """GET /api/feishu/config — read Feishu config + masked credential status."""
+    # A channel's settings are the owner's: only the owner or a teammate reads them.
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    owner_denied = await require_owner_for_dashboard_caller(request, "feishu.config.read")
+    if owner_denied is not None:
+        return owner_denied
     from kiro_crew.config.loader import (  # noqa: F811
         CRED_FEISHU_APP_ID,
         CRED_FEISHU_APP_SECRET,
@@ -486,6 +492,15 @@ async def _feishu_config_save_locked(request: web.Request) -> web.Response:
                 )
             except ConfigReadError:
                 return _corrupt_config()
+            except OSError:
+                # Full disk, read-only storage: the atomic write left the file as
+                # it was, so this is a refusal the caller can report and retry.
+                logger.warning("feishu config save: config.json write failed", exc_info=True)
+                message = "failed to write config file"
+                _audit_denial(message)
+                return web.json_response(
+                    {"error": message, "code": "config_write_failed"}, status=500
+                )
 
         if env_updates:
             # A failed .env write undoes the config commit above, so a refused

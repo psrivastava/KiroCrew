@@ -53,6 +53,8 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from kiro_crew import session_compaction_mark
+from kiro_crew.computer_use.index import forget_shown
 from kiro_crew.config.loader import AUTOCOMPACT_PCT_MAX, AUTOCOMPACT_PCT_MIN
 from kiro_crew.session_map import SUPPRESS_REPLAY_FLAG
 from kiro_crew.session_parts.policy import _resolve_compact_wait_secs
@@ -206,6 +208,11 @@ def consume_needs_reinjection(self: SessionManager, key: str) -> bool:
     return self._compaction.consume_needs_reinjection(key)
 
 
+def note_reinjection_landed(self: SessionManager, key: str) -> None:
+    """Clear the persisted reinjection mark once the turn that took it landed."""
+    self._compaction.note_reinjection_landed(key)
+
+
 def remember_agent_spawn_context(self: SessionManager, key: str, texts: list[str]) -> None:
     """Keep the ``agentSpawn`` hook output a live session's first turn sent."""
     session = self._sessions.get(self._fold_key(key))
@@ -217,6 +224,35 @@ def agent_spawn_context(self: SessionManager, key: str) -> tuple[str, ...]:
     """The ``agentSpawn`` hook output kept for a live session; empty if none."""
     session = self._sessions.get(self._fold_key(key))
     return session.agent_spawn_context if session is not None else ()
+
+
+def mark_agent_spawn_context_owed(self: SessionManager, key: str) -> None:
+    """Owe a live session's kept ``agentSpawn`` output to its next prompt.
+
+    For a first turn that ran the hooks and sent no prompt, and for a prompt that
+    sent the output and that a retry's rewind then dropped. The mark lives on the
+    session, so a later session under *key* starts without it.
+    """
+    session = self._sessions.get(self._fold_key(key))
+    if session is not None:
+        session.agent_spawn_context_owed = True
+
+
+def agent_spawn_context_owed_pending(self: SessionManager, key: str) -> bool:
+    """Whether a live session still owes its kept ``agentSpawn`` output to a prompt.
+
+    Read without clearing, like :func:`first_turn_history_owed_pending`: the turn
+    that sends the output settles it once the provider keeps that prompt.
+    """
+    session = self._sessions.get(self._fold_key(key))
+    return bool(session is not None and session.agent_spawn_context_owed)
+
+
+def consume_agent_spawn_context_owed(self: SessionManager, key: str) -> None:
+    """Settle the owed ``agentSpawn`` output once a prompt that sent it was kept."""
+    session = self._sessions.get(self._fold_key(key))
+    if session is not None:
+        session.agent_spawn_context_owed = False
 
 
 def provider_switch_replay_pending(self: SessionManager, key: str) -> bool:
@@ -316,12 +352,18 @@ def note_session_head(
     could be cancelled before the caller receives the lease it must release. A
     failure is logged and swallowed for the same reason: the record is
     bookkeeping, and the claim it rides on has already succeeded.
+
+    A fresh start also drops the persisted compaction mark
+    (:data:`~kiro_crew.session_map.COMPACTED_FLAG`): it sends the full session
+    start, and the compacted transcript the mark described is not resumed.
     """
     try:
         folded = self._fold_key(key)
         if resumed:
             provider.session_head_started = self._session_map.sid_head_pending(folded)
             return
+        if is_new:
+            session_compaction_mark.drop(self._session_map, folded)
         if not is_new or provider.session_head_held is not True:
             return
         sid = getattr(getattr(provider, "client", None), "_session_id", None)
@@ -429,7 +471,14 @@ async def _reset_still_critical(
 async def _fire_compact_callback(
     self: SessionManager, key: str, pct: float, *, success: bool, outcome: str | None = None
 ) -> None:
-    """Delegate compaction callback dispatch."""
+    """Delegate compaction callback dispatch.
+
+    A compaction that gave the session headroom also drops the computer-use tree lines
+    its model was shown, which a compacted conversation may not hold, so the
+    session's next refresh of each window is the whole tree (``refresh_diff``).
+    """
+    if success:
+        forget_shown(key)
     await self._compaction._fire_compact_callback(key, pct, success=success, outcome=outcome)
 
 

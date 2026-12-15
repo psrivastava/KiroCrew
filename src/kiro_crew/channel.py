@@ -22,11 +22,15 @@ from enum import Enum
 from typing import Any
 
 from kiro_crew import name_grant, permission_floor
-from kiro_crew.agent_sdk.drivers.acp_vocab import continue_timed_out_calls
+from kiro_crew.agent_sdk.drivers.acp_vocab import RefusalHopText, continue_timed_out_calls
 from kiro_crew.approval_mode_policy import session_mode_permitted
 from kiro_crew.atomic_write import atomic_write
 from kiro_crew.channel_account_check import session_after_account_check
-from kiro_crew.channel_shell_base import _offerable_base_binary
+from kiro_crew.channel_departed import record_departure, restore_departed
+from kiro_crew.channel_dispatch_verbs import (  # noqa: F401 - re-exported
+    CHANNEL_AGENT_BLOCKED_DISPATCH_TOOLS,
+)
+from kiro_crew.channel_shell_base import _match_trusted_channel_command, _offerable_base_binary
 from kiro_crew.channel_spec_hooks import pre_tool_refusal, turn_spec
 from kiro_crew.config import KiroCrewConfig, live
 from kiro_crew.config.fields import _safe_int
@@ -52,6 +56,7 @@ from kiro_crew.llm_helpers import (
     is_prompt_busy,
     unfinished_turn_error,
 )
+from kiro_crew.messaging.alternation_echo import drop_echo
 from kiro_crew.messaging.renderer import count_redaction_tags, redaction_notice
 from kiro_crew.safety_override import safety_override
 from kiro_crew.trust_patterns import extract_bash_command
@@ -83,47 +88,8 @@ _MAX_A2A_EXCHANGES = 3
 # guaranteeing subscribe() can never park indefinitely.
 _INBOX_POLL_SECS = 1.0
 
-# The dispatch verbs: a channel agent may not START work that outlives its own
-# confined turn.  Every verb here creates or drives an execution context the
-# channel agent does not itself occupy, and that context is NOT confined -- a
-# spawned descendant's session key is ``subagent:<id>``, so a containment check
-# keyed on a ``channel:`` identity does not recognise the descendant, and the
-# descendant holds the full default toolset including every name in the list
-# below.  The verbs are therefore refused at the channel agent's OWN hop, where
-# its ``channel:`` identity is the one thing already verified.
-#
-# Per verb: ``spawn_run`` and ``spawn_sub_agents`` create a descendant outright;
-# ``spawn_continue`` dispatches a fresh task into an existing run's
-# conversation; ``spawn_steer`` injects text a running descendant executes as
-# part of its turn; ``workflow_run`` and ``workflow_rerun_subtree`` run an
-# orchestration of agents, and ``workflow_author`` exists only to feed them;
-# ``task_run`` starts the autonomous task runner; ``register_hook`` opens a
-# dedicated agent session an external POST drives later; ``pod_up`` boots a
-# whole preview gateway as its own host process on its own port, which keeps
-# serving after the turn that started it has ended, and ``pod_restart`` starts
-# that gateway again.
-#
-# The observe-and-tear-down verbs are deliberately ABSENT, and their absence is
-# the qualifier this invariant needs rather than an omission: ``spawn_list``,
-# ``spawn_status``, ``spawn_release``, ``workflow_status``, ``workflow_result``,
-# ``workflow_list``, ``workflow_cancel``, ``workflow_library_list``,
-# ``pod_ls``, ``pod_status`` and ``pod_down`` read or
-# end a context that already exists and start no turn.  ``spawn_status`` returns
-# a retained transcript, so how widely that read is scoped is a question about
-# read scope and not about this boundary.
-CHANNEL_AGENT_BLOCKED_DISPATCH_TOOLS: tuple[str, ...] = (
-    "spawn_run",
-    "spawn_sub_agents",
-    "spawn_continue",
-    "spawn_steer",
-    "workflow_run",
-    "workflow_author",
-    "workflow_rerun_subtree",
-    "task_run",
-    "register_hook",
-    "pod_up",
-    "pod_restart",
-)
+# The dispatch verbs live in ``channel_dispatch_verbs`` (a leaf the core server's
+# containment gate reads without this module); re-exported here.
 
 # Direct-to-user messaging tools a channel agent may never invoke — channel
 # agents communicate exclusively through channel posts.  send_notification
@@ -198,9 +164,10 @@ CHANNEL_AGENT_BLOCKED_TOOLS: tuple[str, ...] = (
     # whoever is in that thread -- the same exfiltration `session_read_message` is
     # blocked for, one step shallower.
     "session_status",
-    # The remote-crew roster: crew names and their agents, the same
-    # exfiltration reason as session_status.
+    # The remote-crew roster (crew names, their agents) and the worker lookup
+    # (MCP server names): the same exfiltration reason as session_status.
     "crew_list",
+    "worker_capabilities",
     "session_create",
     # Creates, opens, binds and seeds a worker in one call: session_create's and
     # session_send's containment reasons together.
@@ -286,33 +253,6 @@ _MCP_SEPARATOR_RE = re.compile(r"_{2,}")
 # over-blocked -- the same filename-versus-tool confusion the negative cases
 # in ``test_channel_blocked_tools.py`` exist to catch.
 _CREW_MCP_SERVER_PREFIX_RE = re.compile(r"(?<![\w.\-/])kirocrew-[A-Za-z0-9-]+_")
-
-
-def _match_trusted_channel_command(cmd: str, agent: "ChannelAgent") -> str | None:
-    """Match a pending shell command against the agent's trust grants.
-
-    Two literal forms only, both case-sensitive (on POSIX ``./Deploy.sh`` and
-    ``./deploy.sh`` are different executables):
-
-    - exact: the whole command text equals a granted command, OR
-    - base: the command is a SIMPLE invocation (see ``_shell_base_binary``)
-      whose binary equals a granted base.
-
-    Compound commands never match a base grant and only match an exact grant
-    granted for that identical compound; there is no pattern language and no
-    per-segment matching, so a grant can never cover text the user did not
-    read. The base is derived with ``_offerable_base_binary``, the same rule the
-    card offers from: a first token holding a backslash has no base, because
-    POSIX tokenizing drops the backslash and ``n\\pm`` would otherwise match a
-    ``npm`` grant while Windows runs a different file. Returns an audit label
-    or None.
-    """
-    if cmd in agent._trusted_commands:
-        return f"command:{cmd}"
-    base = _offerable_base_binary(cmd)
-    if base is not None and base in agent._trusted_bases:
-        return f"base:{base}"
-    return None
 
 
 def _blocked_tool_named(rendered: str) -> bool:
@@ -442,6 +382,7 @@ class Channel:
     topic: str
     orchestrator_id: str | None = None
     members: dict[str, ChannelAgent] = field(default_factory=dict)
+    departed: dict[str, dict[str, str]] = field(default_factory=dict)  # see channel_departed
     messages: list[ChannelMessage] = field(default_factory=list)
     _msg_index: dict[str, ChannelMessage] = field(default_factory=dict)
     exchange_counts: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -496,7 +437,7 @@ class Channel:
         )
         self.members[agent_id] = agent
         if is_orchestrator:
-            self.orchestrator_id = agent_id
+            self._make_sole_orchestrator(agent_id)
         self._broadcast(
             "channel_agent_joined",
             {
@@ -507,11 +448,35 @@ class Channel:
         self._save()
         return agent
 
+    def _make_sole_orchestrator(self, agent_id: str) -> None:
+        # Routing hands every top-level human post to each seat whose flag is set, so a
+        # second flagged seat answers every post a second time.
+        for member in self.members.values():
+            member.is_orchestrator = member.id == agent_id
+        self.orchestrator_id = agent_id
+
+    def _hand_orchestrator_to_earliest_seat(self) -> None:
+        # Only the orchestrator receives an unmentioned top-level human post, so a room left
+        # without one silently drops every such post. The earliest-joined seat still running
+        # takes over, since routing skips a finished or failed one. A restored room has every
+        # seat finished, so its earliest seat takes over.
+        seats = list(self.members.values())
+        successor = next((s for s in seats if s.state not in ("done", "failed")), None)
+        successor = successor or next(iter(seats), None)
+        if successor is None:
+            self.orchestrator_id = None
+            return
+        successor.listen_mode = ListenMode.ALL
+        self._make_sole_orchestrator(successor.id)
+
     def remove_agent(self, agent_id: str, reason: str = "dismissed") -> bool:
         agent = self.members.pop(agent_id, None)
         if not agent:
             return False
+        if self.orchestrator_id == agent_id:
+            self._hand_orchestrator_to_earliest_seat()
         agent.state = "done"
+        record_departure(self.departed, agent.id, agent.role, agent.agent_name)
         # Stop its loop as ``ChannelManager.close`` does. Left running, a working
         # member wrote "listening" back over "done", kept consuming, and held its
         # session until the gateway exited; close cannot reach it either, since it
@@ -747,6 +712,7 @@ class Channel:
             "topic": self.topic,
             "orchestrator_id": self.orchestrator_id,
             "members": {k: v.to_dict() for k, v in self.members.items()},
+            "departed": list(self.departed.values()),
             "message_count": len(self.messages),
             "created_at": self.created_at,
         }
@@ -759,6 +725,7 @@ class Channel:
             "orchestrator_id": self.orchestrator_id,
             "created_at": self.created_at,
             "members": {k: v.to_dict() for k, v in self.members.items()},
+            "departed": list(self.departed.values()),
             "messages": [m.to_dict() for m in self.messages],
             "exchange_counts": {f"{a}:{b}": c for (a, b), c in self.exchange_counts.items()},
             "trusted": self.trusted,
@@ -791,6 +758,15 @@ class Channel:
                 ),
             )
             ch.members[aid] = agent
+        ch.departed = restore_departed(data.get("departed"), ch.members)
+        # A saved room can carry several flagged seats; keep the one orchestrator_id names.
+        flagged = [aid for aid, member in ch.members.items() if member.is_orchestrator]
+        if flagged:
+            ch._make_sole_orchestrator(
+                ch.orchestrator_id if ch.orchestrator_id in flagged else flagged[0]
+            )
+        else:
+            ch._hand_orchestrator_to_earliest_seat()
         for md in data.get("messages", []):
             msg = ChannelMessage(
                 id=md["id"],
@@ -961,6 +937,20 @@ class ChannelManager:
 # ── Channel Agent Execution Loop ──
 
 
+def _session_agent_kwargs(agent_name: str) -> dict[str, Any]:
+    """``get_or_create``'s agent arguments: a crewmate (``default``) runs its template.
+
+    Passed raw, a crewmate name reached the skill view as an agent with no spec.
+    Blocking (config read): run it off the event loop.
+    """
+    if not agent_name:
+        return {"agent": None}
+    from kiro_crew.cli_chat import _resolve_cli_agent
+
+    kiro_agent, crew_agent, _model, _store = _resolve_cli_agent(KiroCrewConfig.load(), agent_name)
+    return {"agent": kiro_agent, "crew_agent": crew_agent}
+
+
 async def run_channel_agent(
     agent: ChannelAgent,
     channel: Channel,
@@ -977,7 +967,7 @@ async def run_channel_agent(
     try:
         client, _is_new, _resumed = await sessions.get_or_create(
             agent.session_key,
-            agent=agent.agent_name or None,
+            **await asyncio.to_thread(_session_agent_kwargs, agent.agent_name),
             approval_policy=agent.approval_policy.value,
         )
         # This lease is released only when the member dies, so a busy probe reading the
@@ -1175,7 +1165,7 @@ async def _reacquire_cleared_session(sessions: Any, agent: ChannelAgent) -> Any:
     try:
         client, _is_new, _resumed = await sessions.get_or_create(
             agent.session_key,
-            agent=agent.agent_name or None,
+            **await asyncio.to_thread(_session_agent_kwargs, agent.agent_name),
             approval_policy=agent.approval_policy.value,
         )
     except Exception:
@@ -1237,7 +1227,7 @@ async def _reset_busy_session(sessions: Any, agent: ChannelAgent) -> Any | None:
     try:
         client, _is_new, _resumed = await sessions.get_or_create(
             agent.session_key,
-            agent=agent.agent_name or None,
+            **await asyncio.to_thread(_session_agent_kwargs, agent.agent_name),
             approval_policy=agent.approval_policy.value,
         )
     except Exception:
@@ -1406,7 +1396,7 @@ async def _stream_task(
     from kiro_crew.security import redact_and_truncate
     from kiro_crew.sel import sel
 
-    chunks: list[str] = []
+    text, refusal = "", RefusalHopText()
     # Set once a tool call or a permission request arrived: a session lost after
     # that point is not replayed, because the tool may already have run.
     tool_seen = False
@@ -1416,9 +1406,13 @@ async def _stream_task(
         spec = await turn_spec(client, agent.agent_name)
         # A call whose own silence timer ends the prompt is handed back to the
         # model inside this turn, on the same session (``acp.timed_out_continuation``).
-        async for event in continue_timed_out_calls(client.stream, message):
+        # Each prompt's opening alternation placeholder is dropped (``drop_echo``).
+        async for event in continue_timed_out_calls(
+            lambda prompt: drop_echo(client.stream(prompt)), message
+        ):
+            text = refusal.fold(event, text)
             if event.kind == EVENT_TEXT_CHUNK:
-                chunks.append(event.text)
+                text += event.text
 
             elif event.kind == EVENT_TOOL_CALL:
                 tool_seen = True
@@ -1513,13 +1507,14 @@ async def _stream_task(
                 # YOLO mode (global) or channel trust — auto-approve. A
                 # ``gateway --approval yolo`` grant is for dashboard chats only.
                 _yolo = bool(is_yolo and is_yolo()) and safety_override().is_cli_launch is not True
-                from kiro_crew import mate_held_rules, web_ask_rule
+                from kiro_crew import mate_held_rules, person_ask
 
                 # A moved Bot's limit its worker could not carry exactly
-                # (``mate_held_rules``), or an organisation's ``ask`` on a KAS web
-                # call (``web_ask_rule``): neither YOLO, channel trust nor a trusted
+                # (``mate_held_rules``), or a call only a person may approve
+                # (``person_ask``): neither YOLO, channel trust nor a trusted
                 # command answers a call it covers; it reaches the card.
-                _web_held = bool(web_ask_rule.held_phrases(event))
+                _web_phrases = await person_ask.held_phrases(event, soft_confirm=not _yolo)
+                _web_held = bool(_web_phrases)
                 _held = (
                     bool(
                         await asyncio.to_thread(
@@ -1576,6 +1571,7 @@ async def _stream_task(
                 _cmd = (
                     extract_bash_command(event.tool_input) if _is_shell and event.tool_input else ""
                 )
+                _no_profile = getattr(event, "shell_loads_no_profile", False) is True
                 # Non-None past this block only for a matched grant that was declined.
                 _ng_refusal: name_grant.Refusal | None = None
                 if (agent._trusted_commands or agent._trusted_bases) and _cmd and not _held:
@@ -1590,13 +1586,12 @@ async def _stream_task(
                         # trusted patterns): a refusal does not reject — the
                         # request falls through to the interactive card below,
                         # where the human decides on this specific command.
-                        # Check the COMMAND THE GRANT MATCHED (_cmd, from
-                        # extract_bash_command) rather than re-deriving it
-                        # from the event: event.shell_command returns None
-                        # for raw non-JSON tool_input, and a None command
-                        # would make the check vouch for nothing while the
-                        # tier still auto-approves.
-                        _ng_refusal = await name_grant.refusal_for_command_off_loop(_cmd)
+                        # Check the COMMAND THE GRANT MATCHED (_cmd): the
+                        # event's shell_command is None for raw non-JSON
+                        # tool_input, which would vouch for nothing.
+                        _ng_refusal = await name_grant.refusal_for_command_off_loop(
+                            _cmd, shell_loads_no_profile=_no_profile
+                        )
                         if _ng_refusal is None:
                             # Audit BEFORE the wire call (approve_tool can raise);
                             # the definitive row follows below.
@@ -1747,12 +1742,13 @@ async def _stream_task(
                     continue
                 # A host refusing every name grant records a per-command tier that never
                 # auto-approves, so the card must not promise it. Read before the Future
-                # exists (a cancel would leak it); a failed read must not wedge the turn,
-                # and reads as refused, as a failed grant check declines.
+                # exists (a cancel would leak it); a failed read must not wedge the turn: refused.
                 try:
-                    _grants_refused = (
-                        _command_grantable
-                        and (await asyncio.to_thread(name_grant.environment_refusal)) is not None
+                    _grants_refused = _command_grantable and (
+                        await asyncio.to_thread(
+                            name_grant.environment_refusal, shell_loads_no_profile=_no_profile
+                        )
+                        is not None
                     )
                 except Exception:
                     logger.exception("name-grant environment check failed")
@@ -1761,6 +1757,9 @@ async def _stream_task(
                 if _ng_refusal is not None:
                     # ``log_text`` is a constant; ``detail`` is built from the unredacted command.
                     _prose += f"\nAsking again even though this is trusted: {_ng_refusal.log_text}."
+                _soft_line = await person_ask.soft_card_line(_web_phrases, event)
+                if _soft_line:
+                    _prose += f"\n{_soft_line}"
                 loop = asyncio.get_running_loop()
                 # Bind-target for a per-command trust decision on THIS
                 # approval: the canonical shell command ("" for non-shell
@@ -1831,15 +1830,14 @@ async def _stream_task(
                     decision = "approved"  # a denied ``trust`` press approves this tool only
 
                 if decision in ("approved", "trust") and _is_shell and _cmd:
-                    # A human read this exact command and said yes: record the
-                    # identity of the file behind each program name (same
-                    # witness the chat slot pins), so a later per-command
-                    # grant is honoured only while the same file answers to
-                    # the name. Pin BEFORE releasing execution: approving
-                    # first would let a self-replacing script swap the file
-                    # and get the replacement pinned. Runs off-loop (stats +
-                    # digests files).
-                    await asyncio.to_thread(name_grant.pin_human_approval, _cmd)
+                    # A human said yes to this exact command: pin the file behind
+                    # each program name (the chat slot's witness), so a later grant
+                    # holds only while the same file answers. Pin BEFORE releasing
+                    # execution (else a self-replacing script gets its replacement
+                    # pinned); off-loop, as it stats and digests files.
+                    await asyncio.to_thread(
+                        name_grant.pin_human_approval, _cmd, shell_loads_no_profile=_no_profile
+                    )
                 if decision in ("approved", "trust"):
                     # Audit BEFORE the wire call (approve_tool can raise); the
                     # definitive row follows below. A rejection is audited once.
@@ -1903,7 +1901,7 @@ async def _stream_task(
             elif event.kind == EVENT_COMPLETE:
                 # A turn the backend never finished is not the agent's reply:
                 # the error branch below posts its notice instead of this text.
-                unfinished = unfinished_turn_error(event, "".join(chunks))
+                unfinished = unfinished_turn_error(event, text)
                 if unfinished is not None:
                     raise unfinished
                 break
@@ -1933,10 +1931,11 @@ async def _stream_task(
         )
         return _STREAM_OK
 
-    # kiro-cli's [STEERING steer-…] ack is protocol, not the reply.
+    # kiro-cli's [STEERING steer-…] ack and a quoted directive marker line are protocol.
     from kiro_crew.messaging.driver import strip_steering_markers
+    from kiro_crew.session_directive import strip_quoted_markers
 
-    full_text = strip_steering_markers("".join(chunks)).strip()
+    full_text = strip_quoted_markers(strip_steering_markers(text)).strip()
     if not full_text:
         return _STREAM_OK
     # Sanitize LLM output before posting

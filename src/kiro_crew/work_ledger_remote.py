@@ -24,10 +24,15 @@ fetches and calls these.
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from time import time_ns
 from typing import Any
 
 from kiro_crew.conductor_patrol import PATROL_INTERVAL_SECS
@@ -74,6 +79,7 @@ from kiro_crew.work_vocab import (
     WORK_MAX_PEER_SLOT_CHARS,
     WORK_REASON_STATUSES,
     coerce_retired_bindings,
+    verdict_after_report,
 )
 
 #: The root directory of the remote state records; one of the store's reserved dirs.
@@ -230,6 +236,11 @@ def remote_liveness(board: str, item: WorkItem) -> tuple[bool, bool] | None:
     A remote item never reaches the peer from here: the answer is what the last
     ingest stored, so a read row and the wake gate agree. With no record yet both
     read ``False``. Never raises.
+
+    A stored ``running`` counts only while the crew is up and the last pull that
+    reached it is within :data:`REMOTE_PULL_FRESH_SECS`. A down crew keeps its last
+    answers (``_mark_down``), so without this a worker last seen running on a crew
+    that went away would never read quiet-and-not-running and never go stale.
     """
     if not item.worker_instance_id:
         return None
@@ -240,7 +251,18 @@ def remote_liveness(board: str, item: WorkItem) -> tuple[bool, bool] | None:
         stored = None
     if stored is None:
         return False, False
-    return stored.running, stored.closed
+    return stored.running and _crew_seen_recently(stored), stored.closed
+
+
+def _crew_seen_recently(stored: RemoteState, now: datetime | None = None) -> bool:
+    """Whether *stored*'s crew is up and a pull reached it within the fresh bound."""
+    if stored.crew_state not in ("connected", "connecting"):
+        return False
+    moment = parse_stamp(stored.ingested_at) if stored.ingested_at else None
+    if moment is None:
+        return False
+    age = ((now or datetime.now(timezone.utc)) - moment).total_seconds()
+    return -REMOTE_PULL_FRESH_SECS < age <= REMOTE_PULL_FRESH_SECS
 
 
 def item_liveness(
@@ -306,22 +328,86 @@ def _open_remote_items(board_dir: Path) -> list[WorkItem]:
     return out
 
 
-def _has_pending_close(board_dir: Path) -> bool:
-    """Whether *board_dir* holds an item with a ``retired`` binding. Never raises."""
+#: :func:`_has_pending_close` per items directory, ``path -> (stamp, answer)``. Every
+#: writer replaces an item file whole through ``atomic_write`` (a temp file in the
+#: directory, then a rename), and a removal unlinks one, so an unchanged
+#: ``(st_ino, st_mtime_ns)`` means an unchanged set of item files. The close sweep
+#: (``remote_puller.sweep_closes``) walks every board on every patrol tick, and
+#: reading each item file each time took it past its bound on a busy home.
+#:
+#: shortcut: a hand edit made in place leaves the directory's stamp alone and is
+#: seen only once the directory next changes; no writer here edits in place.
+_PENDING_CLOSE_MEMO: OrderedDict[str, tuple[tuple[int, int], bool]] = OrderedDict()
+_PENDING_CLOSE_MEMO_MAX = 4096
+_PENDING_CLOSE_MEMO_LOCK = threading.Lock()
+#: How long after a directory's last change its answer may be kept. A write in the
+#: same timestamp tick as the stamp a walk started under leaves that stamp as it
+#: was, so a directory changed this recently is walked again on the next call. Two
+#: seconds covers the coarsest timestamp in common use (FAT's).
+_PENDING_CLOSE_SETTLED_NS = 2_000_000_000
+
+
+def _items_stamp(items: Path) -> tuple[int, int] | None:
+    """*items*' ``(st_ino, st_mtime_ns)``, or ``None`` when it has no usable one."""
     try:
-        entries = sorted((board_dir / _ITEMS_DIR).glob("it_*.json"))
+        st = items.stat()
     except OSError:
-        return False
-    for entry in entries:
+        return None
+    return (st.st_ino, st.st_mtime_ns) if st.st_ino else None
+
+
+def _has_pending_close(board_dir: Path) -> bool:
+    """Whether *board_dir* holds an item with a ``retired`` binding. Never raises.
+
+    Reads the item files only when the items directory changed since the answer
+    kept in :data:`_PENDING_CLOSE_MEMO`.
+    """
+    items = board_dir / _ITEMS_DIR
+    key = str(items)
+    before = _items_stamp(items)
+    settled = before is not None and time_ns() - before[1] >= _PENDING_CLOSE_SETTLED_NS
+    if before is not None:
+        with _PENDING_CLOSE_MEMO_LOCK:
+            kept = _PENDING_CLOSE_MEMO.get(key)
+            if kept is not None and kept[0] == before:
+                _PENDING_CLOSE_MEMO.move_to_end(key)
+                return kept[1]
+    found, whole = _walk_pending_close(items)
+    if before is None or not settled:
+        return found
+    # A "no" from a walk that could not read every file is not kept: the file it
+    # missed may hold the binding, and its next read may succeed.
+    if (found or whole) and _items_stamp(items) == before:
+        with _PENDING_CLOSE_MEMO_LOCK:
+            _PENDING_CLOSE_MEMO[key] = (before, found)
+            _PENDING_CLOSE_MEMO.move_to_end(key)
+            while len(_PENDING_CLOSE_MEMO) > _PENDING_CLOSE_MEMO_MAX:
+                _PENDING_CLOSE_MEMO.popitem(last=False)
+    return found
+
+
+def _walk_pending_close(items: Path) -> tuple[bool, bool]:
+    """``(found, whole)``: whether a file in *items* holds a ``retired`` binding, and
+    whether every file was read. Never raises."""
+    try:
+        with os.scandir(items) as listing:
+            names = sorted(
+                entry.name for entry in listing if fnmatch.fnmatch(entry.name, "it_*.json")
+            )
+    except OSError:
+        return False, False
+    whole = True
+    for name in names:
+        entry = items / name
         try:
             raw = _read_json_record(entry)
         except Exception:  # noqa: BLE001 - one torn file must not hide the rest
             raw = None
-        if isinstance(raw, dict) and any(
-            b["state"] == "retired" for b in WorkItem.from_dict(raw).retired_bindings
-        ):
-            return True
-    return False
+        if not isinstance(raw, dict):
+            whole = False
+        elif any(b["state"] == "retired" for b in WorkItem.from_dict(raw).retired_bindings):
+            return True, whole
+    return False, whole
 
 
 def _board_dirs() -> list[Path]:
@@ -367,7 +453,9 @@ def boards_with_pending_close() -> list[str]:
 
     Local file reads only. Walks every board, its closed items included, so a slot
     retired before its item closed is still found once that conductor's patrol has
-    stopped. The key comes from the board's own header, and a header whose key does
+    stopped; a board whose items directory is unchanged since its last walk is
+    answered from :data:`_PENDING_CLOSE_MEMO` with one stat. The key comes from the
+    board's own header, and a header whose key does
     not name the directory it sits in is skipped, so a close never runs against a
     board it cannot address. Never raises.
     """
@@ -418,11 +506,7 @@ def remote_pull_fresh(board: str, item: WorkItem, now: datetime | None = None) -
     if not stored.roster_read:
         # The slot list was not read, so whether the worker is gone is unknown.
         return False
-    moment = parse_stamp(stored.ingested_at) if stored.ingested_at else None
-    if moment is None:
-        return False
-    age = ((now or datetime.now(timezone.utc)) - moment).total_seconds()
-    return -REMOTE_PULL_FRESH_SECS < age <= REMOTE_PULL_FRESH_SECS
+    return _crew_seen_recently(stored, now)
 
 
 def _require_peer_text(value: Any, cap: int, name: str) -> str:
@@ -459,6 +543,9 @@ def apply_remote_bind(
             )
         item.worker_session_key = slot
         item.worker_instance_id = crew
+        # The crew has not reported, and a wake_at on a released item was left by an
+        # earlier local worker (apply_local_release keeps it), never this one.
+        item.wake_at = None
         event = _commit_item_locked(slot_key, item, "bind", f"{slot} on crew {crew}")
     return {"conductor": None, "item": item, "event": event}
 
@@ -660,9 +747,12 @@ def apply_remote_report(
             )
         item.status = checked_status
         item.reason = checked_reason
-        # A peer report carries no discussion, and a report replaces it, as the fold
-        # replaces it on every report entry.
+        item.verdict = verdict_after_report(checked_status, item.verdict)
+        # A peer report carries no discussion and no wake_at, and a report replaces
+        # both, as the fold does on every report entry. Any wake_at here was left by
+        # an earlier local worker (apply_local_release keeps it), never this one.
         item.discussion = None
+        item.wake_at = None
         item.summary = checked_summary
         item.artifacts = checked_artifacts
         if checked_pr is not None:

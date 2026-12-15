@@ -1,8 +1,8 @@
 import type { ChatMessage } from '../../types'
 import type { DisplayItem, TurnItem } from './types'
-import { isSubagentCompletionMessage } from './subagentCompletion'
+import { isSubagentCompletionMessage } from '../../lib/subagentCompletion'
 import { isNoteRow } from '../../lib/noteContract'
-import { isSystemNoticeRow } from './CompactionCard'
+import { isSystemNoticeRow } from '../../lib/systemNotice'
 import { injectOpensTurn } from './RecoveryCard'
 
 /** Roles that fold into a collapsible group in the turn view. Thinking is NOT
@@ -673,4 +673,19 @@ export function stripAppEnvelope(content: string): string {
   return content
     .replace(/^\[MCP app message from ".*"\]\n/, '')
     .replace(/\n\[End of MCP app message\]$/, '')
+}
+
+/** Map message index → displayItems index, for scroll-to-match and the turn minimap. */
+export function buildMessageToDisplayIdx(items: DisplayItem[]): Map<number, number> {
+  const map = new Map<number, number>()
+  items.forEach((item, di) => {
+    if (item.kind === 'turn') {
+      for (const ti of item.items) {
+        if (ti.kind === 'single') map.set(ti.idx, di)
+        else if (ti.kind === 'group') ti.msgs.forEach((_, mi) => map.set(ti.startIdx + mi, di))
+      }
+    } else if (item.kind === 'single') map.set(item.idx, di)
+    else if (item.kind === 'group') item.msgs.forEach((_, mi) => map.set(item.startIdx + mi, di))
+  })
+  return map
 }

@@ -9,8 +9,10 @@ import { join } from 'node:path'
 import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react'
 import { renderWithProviders as renderBare, createTestStore } from './helpers'
 import { namedCeiling } from './namedCeiling'
+import { LAZY_ROUTE_CHUNK } from './lazyRouteChunk'
 import { readIndexCss } from './indexCssSource'
 import App, { NavBadge } from '../App'
+import { api } from '../api/client'
 import { sseConnected, sseDisconnected, markSlotUnread } from '../store/dashboardSlice'
 import { openActivityPanel, sseSubagentQueued } from '../store/chatSlice'
 import { SHORTCUTS_ENABLED_KEY } from '../hooks/useKeyboardShortcuts'
@@ -18,6 +20,7 @@ import SegmentedControl from '../components/SegmentedControl'
 import { safeSetItem } from '../utils/safeStorage'
 import { FEATURE_REQUEST_PROMPT_FALLBACK } from '../prompts/featureRequest'
 import { consumeChatHandoff } from '../utils/errorReport'
+import { MORE_BELOW_MASK } from '../components/ModelEffortDropdown'
 
 /** Chrome the side tracks never get: the header's own `pl-2 pr-3` (20px) plus the
  *  two 12px track gaps. Subtracted before reasoning about a group's width —
@@ -528,20 +531,19 @@ describe('App routing', () => {
   // CapabilitiesPage is a lazy route chunk, so it lands after a Suspense tick.
   it('redirects /agents to the Customize panel', async () => {
     renderWithProviders(<App />, { route: '/agents' })
-    expect(await screen.findByTestId('capabilities-page')).toBeInTheDocument()
+    expect(await screen.findByTestId('capabilities-page', undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
   })
 
-  // /projects now resolves through BuiltinAppRoute -> BUILTIN_COMPONENT_REGISTRY
-  // like every other builtin app page, so the component arrives lazily behind a
-  // Suspense fallback. These two await it rather than querying synchronously.
+  // ProjectsPage is a `lazyPage` route chunk, and /tasks redirects to it, so
+  // both wait for the chunk rather than querying synchronously.
   it('renders projects page at /projects', async () => {
     renderWithProviders(<App />, { route: '/projects' })
-    expect(await screen.findByTestId('projects-page')).toBeInTheDocument()
+    expect(await screen.findByTestId('projects-page', undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
   })
 
   it('redirects /tasks to /projects', async () => {
     renderWithProviders(<App />, { route: '/tasks' })
-    expect(await screen.findByTestId('projects-page')).toBeInTheDocument()
+    expect(await screen.findByTestId('projects-page', undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
   })
 
   it('renders logs page at /logs', () => {
@@ -558,7 +560,7 @@ describe('App routing', () => {
     ['/capabilities', 'capabilities-page'],
   ])('renders the lazy route page at %s', async (route, testId) => {
     renderWithProviders(<App />, { route })
-    expect(await screen.findByTestId(testId)).toBeInTheDocument()
+    expect(await screen.findByTestId(testId, undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
   })
 
   // A rejected lazy import must stay inside its route area, preserve its
@@ -570,7 +572,7 @@ describe('App routing', () => {
     try {
       sessionStorage.clear()
       const view = renderWithProviders(<App />, { route: '/hooks' })
-      const notice = await screen.findByRole('alert')
+      const notice = await screen.findByRole('alert', undefined, LAZY_ROUTE_CHUNK)
       const caughtDiagnostic = '[vitest] There was an error when mocking a module.'
       expect(notice).toHaveTextContent("This page couldn't load. Check the connection to the gateway, then try again.")
       expect(notice).toHaveTextContent(caughtDiagnostic)
@@ -590,7 +592,7 @@ describe('App routing', () => {
       expect(await screen.findByRole('alert')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: 'Try Again' }))
 
-      expect(await screen.findByTestId('hooks-page')).toBeInTheDocument()
+      expect(await screen.findByTestId('hooks-page', undefined, LAZY_ROUTE_CHUNK)).toBeInTheDocument()
       expect(hooksPageMock.attempts).toBe(2)
     } finally {
       consoleError.mockRestore()
@@ -715,6 +717,51 @@ describe('App routing', () => {
     expect(await screen.findByText('App 9')).toBeInTheDocument()
     // Toggle now offers to collapse again.
     expect(screen.getByTitle(/show fewer apps/i)).toBeInTheDocument()
+  })
+
+  it('scrolls the whole rail as one region above a pinned Settings block', async () => {
+    const { api } = await import('../api/client')
+    const manyApps = Array.from({ length: 8 }, (_, i) => ({
+      name: `app${i}`,
+      displayName: `App ${i}`,
+      enabled: true,
+      origin: 'installed',
+      manifest: { ui: { pages: [{ route: `/apps/app${i}`, icon: 'Package', label: `App ${i}` }] } },
+    }))
+    ;(api.listApps as ReturnType<typeof vi.fn>).mockResolvedValueOnce(manyApps)
+    localStorage.setItem('mc-apps-expanded', '1')
+    renderWithProviders(<App />, { route: '/chat' })
+    await screen.findByText('App 7')
+    const rail = screen.getByRole('navigation', { name: /main navigation/i })
+    const scroller = within(rail).getByTestId('nav-rail-scroller')
+    // The menu row, the primary rows and the Apps list share the one scroller...
+    expect(within(scroller).getByText('App 0')).toBeInTheDocument()
+    expect(within(scroller).getByText('App 7')).toBeInTheDocument()
+    expect(within(scroller).getByText('Discover')).toBeInTheDocument()
+    // ...and no group inside it scrolls on its own.
+    expect(scroller.querySelectorAll('.overflow-y-auto')).toHaveLength(0)
+    // Settings stays outside it, pinned below.
+    const settings = within(rail).getByText('Account & Settings')
+    expect(scroller.contains(settings)).toBe(false)
+    // The hidden scrollbar is replaced by a bottom fade, only while rows are below the fold.
+    const mask = MORE_BELOW_MASK.split(' ')[0]
+    const setOverflow = (hidden: number) => {
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 100 })
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 100 + hidden })
+      Object.defineProperty(scroller, 'scrollTop', { configurable: true, get: () => 0 })
+      act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    }
+    setOverflow(60)
+    expect(scroller.className).toContain(mask)
+    setOverflow(0)
+    expect(scroller.className).not.toContain(mask)
+    // It scrolls only up and down: a finger gets vertical pans only, and a
+    // sideways offset that arrives another way is put back to 0.
+    expect(scroller).toHaveClass('touch-pan-y')
+    let left = 4
+    Object.defineProperty(scroller, 'scrollLeft', { configurable: true, get: () => left, set: (v: number) => { left = v } })
+    act(() => { scroller.dispatchEvent(new Event('scroll')) })
+    expect(scroller.scrollLeft).toBe(0)
   })
 
   it('keeps the overflow toggle visible while expanded (no disappear / layout shift)', async () => {
@@ -971,7 +1018,7 @@ describe('App routing', () => {
     await waitFor(() => expect(store.getState().dashboard.slotsLoaded).toBe(true))
     act(() => { store.dispatch(markSlotUnread({ slot: 'background', ts: '2026-01-01T00:00:05Z' })) })
 
-    const badge = await screen.findByLabelText('1 unread conversations')
+    const badge = await screen.findByLabelText('1 unread conversation')
     expect(badge.className).not.toContain('absolute')
     expect(badge.parentElement).toBe(chord.parentElement)
     expect(chord.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -1005,11 +1052,8 @@ describe('App routing', () => {
     // fix above), so a bare "1" pill beside a bare bot glyph and "2" has to be
     // tellable apart without a screen reader. Both carry the label as `title`.
     //
-    // The title is the label ALONE, deliberately: the labels are plural phrases,
-    // so reusing the aria string would render a visible "1 unread conversations"
-    // at count 1. The count is already in the pill, so the title does not repeat
-    // it — asserted below, or the grammar defect returns the moment someone
-    // "helpfully" switches these back to ariaLabel.
+    // The title is the label ALONE, deliberately: the count is already in the
+    // pill, so the title does not repeat it — asserted below.
     localStorage.setItem('mc-nav', '0')
     const store = createTestStore()
 
@@ -1019,7 +1063,7 @@ describe('App routing', () => {
     act(() => { store.dispatch(markSlotUnread({ slot: 'background', ts: '2026-01-01T00:00:05Z' })) })
     act(() => { store.dispatch(sseSubagentQueued({ slot: 'background', queued: 2 })) })
 
-    const badge = await screen.findByLabelText('1 unread conversations')
+    const badge = await screen.findByLabelText('1 unread conversation')
     const activity = await screen.findByLabelText('2 subagents in flight')
     expect(badge).toHaveAttribute('title', 'unread conversations')
     expect(activity).toHaveAttribute('title', 'subagents in flight')
@@ -1151,18 +1195,24 @@ describe('App routing', () => {
     }
   })
 
-  it('opens Search Everywhere from the glass header trigger', () => {
-    renderWithProviders(<App />, { route: '/chat' })
-    const trigger = screen.getByRole('button', { name: 'Search sessions, files, and commands' })
-    // The trigger IS the Liquid Glass pane (components/Glass.tsx, rendered as
-    // the button): the material carries the edge, so the control has no border,
-    // fill or utility radius of its own -- only the hover tint step and the
-    // neutral rest shadow every pane wears.
-    expect(trigger).toHaveClass('liquid-glass', 'glass-hover', 'glass-shadow')
-    expect(trigger).not.toHaveClass('border-border', 'bg-card', 'rounded-md', 'rounded-full')
-    fireEvent.click(trigger)
-    expect(screen.getByRole('dialog', { name: 'Search everywhere' })).toBeInTheDocument()
-    return shellSettled()
+  describe('with the Command Bar off', () => {
+    afterEach(() => { vi.mocked(api.kirocrewConfig).mockResolvedValue({ agent: { acp_backend: 'claude' } } as never) })
+    it('opens Search Everywhere from the glass header trigger', async () => {
+      // Command Bar off: the palette loads on the first open, after the setting is read.
+      vi.mocked(api.kirocrewConfig).mockResolvedValue({ dashboard: { command_bar_enabled: false } } as never)
+      renderWithProviders(<App />, { route: '/chat' })
+      const trigger = screen.getByRole('button', { name: 'Search sessions, files, and commands' })
+      // The trigger IS the Liquid Glass pane (components/Glass.tsx, rendered as
+      // the button): the material carries the edge, so the control has no border,
+      // fill or utility radius of its own -- only the hover tint step and the
+      // neutral rest shadow every pane wears.
+      expect(trigger).toHaveClass('liquid-glass', 'glass-hover', 'glass-shadow')
+      expect(trigger).not.toHaveClass('border-border', 'bg-card', 'rounded-md', 'rounded-full')
+      fireEvent.click(trigger)
+      // Waits across QuickSearchSurface's lazyRetry import of CommandPalette.
+      expect(await screen.findByRole('dialog', { name: 'Search everywhere' }, { timeout: 5000 })).toBeInTheDocument()
+      return shellSettled()
+    })
   })
 
   it('renders the search trigger in the header centre track, not as a positioned overlay', () => {
@@ -1184,17 +1234,20 @@ describe('App routing', () => {
     expect(trigger.style.width).toBe('')
     // Header children, in order: left group · centre cell · actions group. The
     // three-track grid depends on that being exactly three in-flow children.
-    const centre = trigger.parentElement!
+    // The trigger's HoverTip wrapper is the cell's item and takes the track.
+    expect(trigger.parentElement).toHaveClass('flex-1')
+    const centre = trigger.parentElement!.parentElement!
     const header = centre.parentElement!
     const flow = [...header.children].filter(el => !el.className.includes('absolute'))
     expect(flow[0]).toHaveClass('tb-left')
     expect(flow[1]).toBe(centre)
     expect(flow[2]).toHaveClass('tb-right')
-    // The centre cell holds the trigger and the focus-mode toggle, and nothing
-    // else: a third control there is what website/AUTOSDE.yaml's
-    // max-two-buttons-per-row rule forbids.
+    // The centre cell holds the trigger and the focus-mode toggle (each inside
+    // its hint's wrapper), and nothing else: a third control there is what
+    // website/AUTOSDE.yaml's max-two-buttons-per-row rule forbids.
     expect([...centre.children]).toHaveLength(2)
-    expect(centre.children[1]).toBe(screen.getByTestId('focus-mode-toggle'))
+    expect(centre.children[1]).toBe(screen.getByTestId('focus-mode-toggle').parentElement)
+    expect(centre.children[1]).toHaveAttribute('data-hover-tip')
     return shellSettled()
   })
 

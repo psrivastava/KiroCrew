@@ -333,7 +333,9 @@ class TestCopilotWrongVersion:
         (tmp_path / "copilot.cmd").write_text("@echo off\n")
         assert copilot_installed_version(str(tmp_path / "copilot.cmd")) == "1.0.102"
 
-    @pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot"}))
+    @pytest.mark.parametrize(
+        "backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot", "opencode"})
+    )
     def test_no_other_harness_reads_a_version(self, backend, monkeypatch):
         from kiro_crew.agent_sdk.drivers import acp as driver
 
@@ -358,6 +360,21 @@ class TestCopilotWrongVersion:
         )
         assert _row(wrong, frozenset())["found_version"] == "1.0.103"
         assert _row(clamped, frozenset())["found_version"] == ""
+
+    @pytest.mark.parametrize("host_backend, cause", [("none", "host"), ("namespace", "setting")])
+    def test_the_status_row_says_when_the_launch_refuses_the_harness_here(
+        self, monkeypatch, host_backend, cause
+    ):
+        """A harness every session start refuses here says so, and whose fix it is."""
+        from kiro_crew import sandbox
+        from kiro_crew.dashboard.handlers.acp_backend_status import _row
+
+        monkeypatch.setattr(sandbox, "credential_mask_applies", lambda _mode: False)
+        monkeypatch.setattr(sandbox, "detect_backend", lambda: host_backend)
+        codex = probe.BackendInstallState(ACP_BACKEND_CODEX, "codex", probe.INSTALLED)
+        kiro = probe.BackendInstallState(ACP_BACKEND_KIRO, "kiro", probe.INSTALLED)
+        assert _row(codex, frozenset())["sandbox_refusal"] == cause
+        assert _row(kiro, frozenset())["sandbox_refusal"] == ""
 
 
 class TestPiVerdicts:
@@ -1035,9 +1052,12 @@ class TestEndpointPayloadShape:
                 "installed",
                 "missing_components",
                 "install_command",
+                # Text for an install no one command performs (Antigravity); MISSING-only.
+                "install_instructions",
                 # Non-empty only on a wrong-release MISSING verdict (Copilot's pin).
                 "found_version",
                 "restart_required",
+                "sandbox_refusal",
                 "auth",
                 # The capability card, spread into the row rather than nested:
                 # each of these four is read on its own by the panel. What each
@@ -1088,8 +1108,11 @@ class TestEndpointPayloadShape:
             "installed": "installed",
             "missing_components": [],
             "install_command": "",
+            "install_instructions": "",
             "found_version": "",
             "restart_required": False,
+            # Kiro CLI is not an enforced harness, so no host refuses it.
+            "sandbox_refusal": "",
             # Compared against the declaration rather than a literal copy of the
             # remedy: the string is rendered verbatim by the panel, so a literal
             # here would pin the WORDING, and every reword of the operator advice

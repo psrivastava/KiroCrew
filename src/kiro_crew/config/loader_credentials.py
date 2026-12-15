@@ -777,9 +777,13 @@ _warned_undecodable_env: set[str] = set()
 class EnvFileWideEncodingError(UnicodeDecodeError):
     """A ``.env`` starts with a UTF-16 or UTF-32 byte-order mark.
 
-    Readers catch exactly this to treat the file as unset. Any other decode
-    error (a BOM-less file invalid in the chosen encoding) propagates as it
-    always has, so the BOM handling cannot hide an unrelated bad file.
+    A caller that treats only a wide file as unset catches exactly this, so
+    any other decode error (a BOM-less file invalid in the chosen encoding)
+    still reaches it and the BOM handling cannot hide an unrelated bad file;
+    the in-place rewriters work this way. The three credential readers
+    (:meth:`KiroCrewConfig.load_credentials`, :func:`read_env_credentials_raw`
+    and :func:`read_env_file_credential`) catch every
+    :class:`UnicodeDecodeError` instead.
 
     ``encoding`` is the codec the mark declares (``"utf-32-le"`` and so on)
     and ``object`` holds only the mark itself, never the credentials after
@@ -938,14 +942,14 @@ def read_env_file_credential(
 
     Same line format :meth:`KiroCrewConfig.load_credentials` parses (one pair
     per line, ``#`` comments, no quotes required, last occurrence wins).
-    Returns ``""`` when the file is absent, unreadable or UTF-16/UTF-32 encoded —
-    callers treat the credential as unset rather than failing.
+    Returns ``""`` when the file is absent, unreadable or undecodable (UTF-16/
+    UTF-32, or a byte invalid in its encoding) — callers treat the credential
+    as unset rather than failing.
 
     ``definitive``, when given, receives ONE bool from this same read: True when
     the file was decoded or does not exist, so an empty answer means the key is
-    not there; False when it could not be read or is UTF-16/UTF-32, so an empty
-    answer proves nothing. Any other decode error propagates, as before, and
-    records nothing.
+    not there; False when it could not be read or decoded, so an empty answer
+    proves nothing.
 
     Blocking file IO: call via ``asyncio.to_thread`` from async paths.
     """
@@ -956,7 +960,7 @@ def read_env_file_credential(
         if definitive is not None:
             definitive.append(True)
         return ""
-    except EnvFileWideEncodingError as exc:
+    except UnicodeDecodeError as exc:
         warn_undecodable_env(ep, exc)
         if definitive is not None:
             definitive.append(False)
@@ -968,8 +972,10 @@ def read_env_file_credential(
     if definitive is not None:
         definitive.append(True)
     # The shared parser, so this per-key read sees the file exactly as the boot
-    # load and the live watcher do (last occurrence of a key wins).
-    return parse_env_lines(text).get(key, "")
+    # load and the live watcher do (last occurrence of a key wins), looked up by
+    # ``os.environ`` entry: on Windows a ``jira_api_token`` line is the value boot
+    # seeded into ``JIRA_API_TOKEN``, so it answers for that key here too.
+    return _effective_entry_values(parse_env_lines(text)).get(_env_name_key(key), "")
 
 
 # Key -> the reason last logged by :func:`resolve_env_credentials`, so a
@@ -998,11 +1004,12 @@ def resolve_env_credentials(
     unchanged, so a hand-edited ``.env`` keeps working as it is.
 
     A reference that cannot be resolved -- a malformed name, a name the vault
-    does not hold, or a vault that cannot be read -- fails closed: its key is
-    left out of the result (the credential reads as unset, never as the literal
-    reference) and one warning names the key and a short fixed reason. No log
-    line or error carries a secret value or a referenced name: only the
-    allowlisted key is ever named.
+    does not hold, an entry that fails to decrypt, or a vault that cannot be
+    read -- fails closed: its key is left out of the result (the credential
+    reads as unset, never as the literal reference) and one warning names the
+    key and a short fixed reason. An entry that fails to decrypt fails only its
+    own key. No log line or error carries a secret value or a referenced name:
+    only the allowlisted key is ever named.
 
     *home* is the directory holding the ``.env`` and its ``.vault``; it defaults
     to the data home. Blocking file IO when *values* holds a reference: call via
@@ -1024,21 +1031,31 @@ def resolve_env_credentials(
         pending[key] = name
     if pending:
         from kiro_crew.secrets import SecretVault
+        from kiro_crew.secrets.items import resolve_field
 
         vault_home = home if home is not None else env_path().parent
+        fetched: dict[str, str] | None
+        unreadable: set[str] = set()
         try:
-            fetched = SecretVault(vault_home).get_many(list(pending.values()))
+            found, unreadable = SecretVault(vault_home).get_items_readable(list(pending.values()))
+            fetched = {
+                name: resolve_field(item_type, value.reveal(), None)
+                for name, (item_type, value) in found.items()
+            }
         except Exception:  # noqa: BLE001 - any vault fault fails closed
             fetched = None
         for key, name in pending.items():
             if fetched is None:
                 failures[key] = "the secrets vault could not be read"
                 continue
+            if name in unreadable:
+                failures[key] = "the vault entry could not be decrypted"
+                continue
             secret = fetched.get(name)
             if secret is None:
                 failures[key] = "the vault holds no secret by that name"
                 continue
-            resolved[key] = secret.reveal()
+            resolved[key] = secret
     _warn_unresolved_env_credentials(failures, resolved_keys=pending.keys() - failures.keys())
     return resolved
 

@@ -434,7 +434,6 @@ class TestSteerRegisteredBeforeAwait:
         slot = _running_slot(state)
 
         async def _steer(message):
-            # Simulate _requeue_unconsumed_steers running mid-await.
             from kiro_crew.dashboard.chat_runner import _requeue_unconsumed_steers
 
             _requeue_unconsumed_steers(state, slot)
@@ -535,7 +534,7 @@ class TestProductionWiring:
 
         src = Path(cd.__file__).read_text(encoding="utf-8")
         register_at = src.index("slot._pending_steers.append(message)")
-        await_at = src.index("await client.steer(wire_message)")
+        await_at = src.index("await client.steer(wire_message")
         assert register_at < await_at, (
             "pending registration must precede the steer RPC await so a turn "
             "dying mid-write still requeues the steer"
@@ -640,6 +639,10 @@ class TestSteerRequeueOnTurnDeath:
             client=MagicMock(),
             _native_card_output={},
             _native_tracker={},
+            # A top-level turn that landed; the release also ends its retry cycle.
+            _prompt_depth=0,
+            _recovering_promise=False,
+            _noticed_leak=False,
         )
 
         await _turn_release_handles(turn)

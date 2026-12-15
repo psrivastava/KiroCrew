@@ -1,13 +1,42 @@
 # Tool approvals: auto-approve one MCP tool so it stops asking
 
-In Normal mode Kiro Crew asks you to authorize each MCP tool call. On the KAS
-engine you can always allow one tool, for example a Slack server's search or
-read tools, so it stops asking while every other tool keeps asking. This page
-shows the place that works (an `allow` rule in `permissions.yaml`), and the
-settings that look like they should auto-approve a tool (`autoApprove`,
-`allowedTools`) but do not.
+In Normal mode Kiro Crew asks you to authorize each MCP tool call the agent does
+not already pre-approve ([Security model](security-model.md#interactive-approval)). To stop one
+tool asking without Trust mode, for example a Slack server's search, turn on
+**Always allow** for that tool in the dashboard. Every other tool keeps asking, and Kiro Crew still
+checks each call of that tool against its safety rules. This page also covers
+the settings that look like they should auto-approve a tool but do not.
 
-## Auto-approve an MCP tool on KAS
+## Always allow one tool
+
+Either of these turns it on, and the next call no longer asks. No restart is
+needed.
+
+- **In MCP Servers** (`/mcp`): on the server's row, click the tool count (for
+  example "12 tools") to open its list in a panel under the row, then turn on
+  the switch beside the tool. The words **Always allow** show beside a switch
+  only while it is on, and the panel says how many of its tools are always
+  allowed.
+- **On the approval card** in a chat: open **Trust** on the card and choose
+  **Always allow this tool**. This call runs, and later calls of the tool do not
+  ask.
+
+Both set the same switch. To make the tool ask again, turn **Always allow** off
+beside it in MCP Servers.
+
+Always allow covers one tool by its exact name. When it is greyed out, the
+reason is shown above the tool list (on the card, under the choice). For
+example, Kiro Crew's own tools never take this grant (the default agent already
+pre-approves many of them; see
+[Security model](security-model.md#interactive-approval)), and neither does a
+server your settings say must ask before every call.
+
+## Many tools at once on KAS: a `permissions.yaml` rule
+
+Prefer Always allow. Use a rule file only when you need a pattern, such as
+every tool whose name starts with `get_`. A rule here lets KAS run the tool
+without asking Kiro Crew first, so Kiro Crew's own checks on those calls are
+skipped.
 
 KAS reads its permission rules from one file in your home folder:
 
@@ -42,11 +71,8 @@ rules:
 - If the file does not parse, KAS ignores its rules and every tool asks again.
   Check the indentation first.
 
-## Add the rule yourself
-
-A rule in `permissions.yaml` lets a tool run without asking you, so it is your
-decision to make. Ask the agent for the exact lines, then add them to the file
-yourself.
+A rule in this file lets a tool run without asking you, so it is your decision
+to make. Ask the agent for the exact lines, then add them to the file yourself.
 
 ## What does not stop the approval prompts
 
@@ -57,8 +83,15 @@ yourself.
   own MCP gateway. A withheld grant is recorded only in Kiro Crew's security
   event log (`mcp_auto_approve_withheld`); nothing in the chat says so, and the
   tool keeps asking.
-- **Trust mode** stops every prompt, not one tool's. Use it only when that is
-  what you want.
+- **Trust mode** stops most prompts in the chat, not one tool's. Use it only
+  when that is what you want. Some still wait for you: the card before an
+  irreversible cloud command, the denied-command rules the maintainer holds,
+  the override card for a sub-agent's call or a background turn, an MCP
+  question that asks you to type or pick something, and a sign-in link; see
+  [Security model](security-model.md#denied-command-rules) and
+  [Blocked commands](blocked-commands.md). Avoid it in Codex chats: a command
+  that runs there can read every file Codex reads, including Codex's sign-in
+  file `~/.codex/auth.json`, and Trust mode lets every such command run without asking you.
 
 To change what a server can do at all, rather than whether it asks, use
 **MCP Servers** (`/mcp`); see [Connections](connections.md).

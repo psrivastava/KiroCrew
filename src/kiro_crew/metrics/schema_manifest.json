@@ -2,6 +2,69 @@
   "_comment": "The exported metric schema: every metric in PRODUCT_METRICS, its kind, unit, instrumentation scope, temporality, attribute keys and closed values. Rows, keys and values are only ever added; see docs/guides/telemetry-otlp-export.md (Metric schema contract). Regenerate with: python test/metrics_schema_helpers.py --write",
   "metrics": [
     {
+      "name": "kirocrew.app.credits",
+      "kind": "counter",
+      "unit": "credit",
+      "scope": "kiro.crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "Activity": {
+          "values": [
+            "credits"
+          ]
+        },
+        "Entity": {},
+        "Feature": {
+          "values": [
+            "app"
+          ]
+        },
+        "entity_version": {}
+      }
+    },
+    {
+      "name": "kirocrew.app.foreground_time",
+      "kind": "counter",
+      "unit": "s",
+      "scope": "kiro.crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "Activity": {
+          "values": [
+            "foreground_time"
+          ]
+        },
+        "Entity": {},
+        "Feature": {
+          "values": [
+            "app"
+          ]
+        },
+        "duration": {
+          "values": [
+            "gt_4h",
+            "le_10s",
+            "le_15m",
+            "le_1h",
+            "le_1m",
+            "le_4h",
+            "le_5m",
+            "other"
+          ]
+        },
+        "entity_version": {},
+        "surface": {
+          "values": [
+            "other",
+            "page",
+            "popout"
+          ]
+        }
+      }
+    },
+    {
       "name": "kirocrew.app.installed",
       "kind": "counter",
       "unit": "1",
@@ -26,6 +89,74 @@
             "default",
             "other",
             "store"
+          ]
+        }
+      }
+    },
+    {
+      "name": "kirocrew.app.opened",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro.crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "Activity": {
+          "values": [
+            "opened"
+          ]
+        },
+        "Entity": {},
+        "Feature": {
+          "values": [
+            "app"
+          ]
+        },
+        "entity_version": {},
+        "surface": {
+          "values": [
+            "desktop",
+            "other",
+            "page",
+            "popout",
+            "shortcut"
+          ]
+        }
+      }
+    },
+    {
+      "name": "kirocrew.app.present",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro.crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "Activity": {
+          "values": [
+            "present"
+          ]
+        },
+        "Entity": {},
+        "Feature": {
+          "values": [
+            "app"
+          ]
+        },
+        "backend": {
+          "values": [
+            "none",
+            "other",
+            "running",
+            "stopped"
+          ]
+        },
+        "entity_version": {},
+        "status": {
+          "values": [
+            "disabled",
+            "enabled",
+            "other"
           ]
         }
       }
@@ -192,6 +323,26 @@
       }
     },
     {
+      "name": "kirocrew.approval_mode.turns",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro_crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "mode": {
+          "values": [
+            "approve_for_me",
+            "normal",
+            "other",
+            "trust",
+            "trust_reads",
+            "yolo"
+          ]
+        }
+      }
+    },
+    {
       "name": "kirocrew.artifact.created",
       "kind": "counter",
       "unit": "1",
@@ -271,6 +422,7 @@
             "completion_evidence_unavailable",
             "consecutive_failures",
             "cycle_cap",
+            "interrupted_cycle",
             "invalid_monitor_record",
             "manual",
             "model_refused",
@@ -290,6 +442,7 @@
             "token_budget",
             "unspecified",
             "unsupported_monitor_version",
+            "unverified_row",
             "user_stop",
             "verdict_stall"
           ]
@@ -392,6 +545,7 @@
             "backend_not_chat_shareable",
             "harness_switched_off",
             "kas_engine_not_shareable",
+            "mcp_registry_governed",
             "member_session",
             "memory_mode_not_shareable",
             "native_subagents",
@@ -743,6 +897,74 @@
       }
     },
     {
+      "name": "kirocrew.feature.used",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro_crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "age": {
+          "values": [
+            "15m_1h",
+            "1d_2d",
+            "1h_1d",
+            "2d_7d",
+            "30d_90d",
+            "7d_30d",
+            "gt_90d",
+            "lt_15m",
+            "other",
+            "unknown"
+          ]
+        },
+        "days_28": {
+          "values": [
+            "1",
+            "15_28",
+            "2_3",
+            "4_7",
+            "8_14",
+            "other",
+            "unknown"
+          ]
+        },
+        "feature": {
+          "values": [
+            "app_install",
+            "app_open",
+            "artifact_create",
+            "bot_chat",
+            "channel_message",
+            "chat",
+            "crew_mode",
+            "followup_card",
+            "install",
+            "lesson",
+            "memory_recall",
+            "monitor_loop",
+            "other",
+            "own_harness",
+            "parallel_chats",
+            "schedule_create",
+            "schedule_run",
+            "skill_custom",
+            "subagent",
+            "voice_dictation",
+            "webhook",
+            "workflow_run"
+          ]
+        },
+        "use": {
+          "values": [
+            "again",
+            "first",
+            "other"
+          ]
+        }
+      }
+    },
+    {
       "name": "kirocrew.feature_video.status",
       "kind": "counter",
       "unit": "1",
@@ -885,7 +1107,8 @@
           "values": [
             "dashboard",
             "other",
-            "spawn"
+            "spawn",
+            "startup"
           ]
         },
         "outcome": {
@@ -1178,6 +1401,40 @@
       }
     },
     {
+      "name": "kirocrew.onboarding.step",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro.crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "Activity": {
+          "values": [
+            "done",
+            "kiro_cli",
+            "other",
+            "own_harness",
+            "sign_in",
+            "skip"
+          ]
+        },
+        "Entity": {
+          "values": [
+            "first_message",
+            "import",
+            "other",
+            "start",
+            "tour"
+          ]
+        },
+        "Feature": {
+          "values": [
+            "onboarding"
+          ]
+        }
+      }
+    },
+    {
       "name": "kirocrew.session.idle_expired",
       "kind": "counter",
       "unit": "1",
@@ -1268,6 +1525,40 @@
       }
     },
     {
+      "name": "kirocrew.tips.context_pick",
+      "kind": "counter",
+      "unit": "1",
+      "scope": "kiro_crew",
+      "temporality": "delta",
+      "status": "active",
+      "attributes": {
+        "placement": {
+          "values": [
+            "card",
+            "other",
+            "thinking"
+          ]
+        },
+        "result": {
+          "values": [
+            "matched",
+            "no_match",
+            "other"
+          ]
+        },
+        "signal": {
+          "values": [
+            "first_use",
+            "none",
+            "not_used",
+            "other",
+            "rate_limited",
+            "turn_draft"
+          ]
+        }
+      }
+    },
+    {
       "name": "kirocrew.tips.feedback",
       "kind": "counter",
       "unit": "1",
@@ -1293,10 +1584,18 @@
             "tips"
           ]
         },
+        "pick": {
+          "values": [
+            "context",
+            "other",
+            "rotation"
+          ]
+        },
         "source": {
           "values": [
             "catalog",
             "curated",
+            "exploratory",
             "generated",
             "other"
           ]

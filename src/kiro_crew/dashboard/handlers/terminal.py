@@ -29,6 +29,7 @@ import subprocess
 import sys as _sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -69,6 +70,7 @@ from kiro_crew.dashboard.handlers.terminal_placement import (
 from kiro_crew.dashboard.handlers.terminal_session import (
     _MAX_SESSION_ID_LEN,
     _MAX_SESSIONS,
+    _TERMINAL_MAX_SESSIONS,
     _completion_cfg,
     _completion_disabled,
     _get_config,
@@ -83,6 +85,7 @@ from kiro_crew.dashboard.handlers.terminal_shell import (
     _pty_child_env,
     _resolve_cwd,
     _resolve_shell,
+    _windows_shell_argv,
 )
 from kiro_crew.dashboard.handlers.terminal_transport import (
     _TAKEOVER_READY_TIMEOUT_S,
@@ -652,7 +655,14 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
     # At the cap, the longest-detached shell gives up its slot in the same step;
     # it ends only once this open goes ahead, and returns to its slot otherwise.
     evicted = None if existing else _take_shell_to_evict(registry, max_sessions, time.monotonic())
-    if not existing and len(registry) >= max_sessions:
+    at_cap = not existing and len(registry) >= max_sessions
+
+    # Reserve a placeholder so concurrent requests see the slot as taken
+    placeholder = not existing and not at_cap
+    if placeholder:
+        registry[session_id] = None
+
+    if at_cap:
         _sel().log_api_access(
             caller=caller,
             operation="terminal.ws.open",
@@ -660,12 +670,17 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
             source="dashboard",
             resources=f"max_sessions={max_sessions}",
         )
-        return web.Response(status=409, text=f"Max {max_sessions} terminal sessions")
-
-    # Reserve a placeholder so concurrent requests see the slot as taken
-    placeholder = not existing
-    if placeholder:
-        registry[session_id] = None
+        # A browser cannot read a refused handshake's body, so the dashboard
+        # would redial and end on a bare "disconnected". Accept and send the
+        # coded refusal instead; no slot was reserved.
+        refusal_ws = web.WebSocketResponse(heartbeat=30, timeout=300)
+        await refusal_ws.prepare(request)
+        await _close_terminal_ws_bounded(
+            refusal_ws,
+            error_message=f"Max {max_sessions} terminal sessions",
+            error_code=_TERMINAL_MAX_SESSIONS,
+        )
+        return refusal_ws
 
     try:
         ws = ws_heartbeat.LagTolerantWebSocketResponse(heartbeat=30, timeout=300)
@@ -721,7 +736,6 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
             await _end_evicted_shell(request.app, ending, max_sessions)
 
         if existing:
-            # Reconnect to existing PTY.
             replaced = await _replace_terminal_ws(existing, ws)
             if not replaced:
                 _sel().log_api_access(
@@ -774,7 +788,7 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
             if not request.query.get("cwd") and not os.path.isdir(cwd):
                 cwd = os.path.expanduser("~")
             env = _pty_child_env({"KIROCREW_TERMINAL": "1"})
-            argv = [shell, "-NoLogo"] if "powershell" in shell.lower() else [shell]
+            argv = _windows_shell_argv(shell, cwd)
             if remote_argv is not None:
                 argv, cwd = remote_argv, os.path.expanduser("~")
                 env = _remote_pty_env({"KIROCREW_TERMINAL": "1"})
@@ -1042,6 +1056,10 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
 
     async def read_pty():
         reader_ended = False
+        # The shell's own thread, never the default executor: an idle shell parks
+        # this read for as long as it lives, so enough open tabs would hold every
+        # default worker and stop each to_thread caller in the gateway.
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mc-pty-reader")
         try:
             loop = asyncio.get_running_loop()
             if sess.winpty is not None:
@@ -1049,7 +1067,7 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
             else:
                 reader = lambda: os.read(sess.master_fd, 4096)  # noqa: E731  # wokeignore:rule=master
             while True:
-                data = await loop.run_in_executor(None, reader)
+                data = await loop.run_in_executor(pool, reader)
                 if not data:
                     reader_ended = True
                     break
@@ -1058,6 +1076,9 @@ async def api_terminal_ws(request: web.Request) -> web.WebSocketResponse | web.R
             # EIO: the child exited, or a teardown closed the fd under us.
             # _handle_pty_reader_end tells those apart.
             reader_ended = True
+        finally:
+            # A read still parked frees its thread when the shell ends.
+            pool.shutdown(wait=False)
         if reader_ended:
             await _handle_pty_reader_end(registry, sess, bus=notification_bus)
 
@@ -1577,10 +1598,12 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _format_idle,
         _notify_shell_failed,
         _orphan_timeout_s,
+        _push_reap_note,
         _record_orphan_reap,
         _shell_failure_note,
         _shell_to_evict,
         _sweep_terminals,
+        _timed_out_note_body,
         end_shells_if_policy_refuses,
         reap_orphaned_terminals,
     )
@@ -1597,6 +1620,10 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _enabled_cache,
         _policy_refuses_terminal,
         _read_terminal_config,
+    )
+    from kiro_crew.dashboard.handlers.terminal_shell import (  # noqa: F401
+        _CMD_UNC_NOTICE,
+        _is_unc,
     )
     from kiro_crew.dashboard.handlers.terminal_transport import (  # noqa: F401
         _CSI_QUERIES,

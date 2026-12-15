@@ -12,6 +12,7 @@ import { setMovedSlot, useMovedSlot } from '../../../hooks/useMoveSlotToFolder'
 import { pathBasename } from '../../../utils/pathBasename'
 import { TipCard, type useTipTrigger } from '../../../components/TipCard'
 import VoicePlaybackBar from '../../../components/VoicePlaybackBar'
+import { VoiceSpeedProvider, VoiceSpeedSaveNotice } from '../../../components/VoiceSpeedControl'
 import { i18nT } from '../../../i18n/t'
 import type { RootState } from '../../../store'
 import FolderSuggestionCard from '../FolderSuggestionCard'
@@ -46,6 +47,8 @@ interface ComposerAboveBandOptions {
   projectLocked: boolean
   activeTip: ReturnType<typeof useTipTrigger>['tip']
   dismissTip: ReturnType<typeof useTipTrigger>['dismiss']
+  /** Why this turn's tip read failed, or null. */
+  tipError: ReturnType<typeof useTipTrigger>['error']
   /** Send now after a lost send race: a new send of the session's draft. */
   onSendNow: (sessionKey: string) => void
 }
@@ -66,6 +69,7 @@ export function useComposerAboveBand({
   projectLocked,
   activeTip,
   dismissTip,
+  tipError,
   onSendNow,
 }: ComposerAboveBandOptions) {
   const { sessionControls, sessionControlsError, sessionControlStatusError, chatFolders, chatFoldersError, folderSortMode, folderSortError } = controls
@@ -83,7 +87,10 @@ export function useComposerAboveBand({
     void langGen
     return (
     <>
-      <VoicePlaybackBar />
+      <VoiceSpeedProvider>
+        <VoicePlaybackBar />
+        <VoiceSpeedSaveNotice />
+      </VoiceSpeedProvider>
       <SessionCollabStrip sessionKey={activeSlot} typing={composerTypingSignal} />
       <SendRaceNotice sessionKey={activeSlot} onSendNow={onSendNow} />
       {/* Session-control failures surface HERE, beside the chips they
@@ -105,20 +112,29 @@ export function useComposerAboveBand({
           failure can be seen at all. It is gated on a control
           actually existing, though: with no chips on screen a folder
           failure is not a session-control problem, and calling it one
-          would put an unexplained notice on every composer. */}
+          would put an unexplained notice on every composer.
+
+          This notice and the folder-order one below sit on the dock's
+          glass at the `thick` step, like the Read aloud bar: on their own
+          they are bare text or a translucent tint, which lets the
+          transcript scrolling under the dock show through their words.
+          This pane takes no hue: the red text on a red-mixed pane falls
+          below AA in some dark palettes. */}
       {(sessionControlsError
         || sessionControlStatusError
         || (chatFoldersError && sessionControls.length > 0)) && (
         <div className="pt-1.5" key="session-controls-error">
-          <ErrorNotice
-            title={i18nT('components.sessionControlHost.controls_unavailable')}
-            message={
-              (sessionControlsError || sessionControlStatusError || chatFoldersError)
-                ?.message
-            }
-            askAgent
-            variant="inline"
-          />
+          <Glass variant="chip" thickness="thick" radius={8} className="flex px-3 py-1.5">
+            <ErrorNotice
+              title={i18nT('components.sessionControlHost.controls_unavailable')}
+              message={
+                (sessionControlsError || sessionControlStatusError || chatFoldersError)
+                  ?.message
+              }
+              askAgent
+              variant="inline"
+            />
+          </Glass>
         </div>
       )}
       {/* In-flow tip inside the composer's own width wrapper: shares
@@ -170,16 +186,21 @@ export function useComposerAboveBand({
             not saved until Accept, and the hand-off navigates
             away and unmounts it -- so the line under the notice
             is the one phrase every surface uses for this failure
-            plus where the hand-off lives. */}
+            plus where the hand-off lives.
+            `nested`: the glass frames it, so it draws no box of its
+            own. Its top rule and padding are the pane's top edge,
+            which is why the pane pads only the other three sides.
+            Radius and inset match the suggestion card below it. */}
         {folderSortError !== null && !sidebarOnScreen && (
-          <ErrorNotice
-            title={i18nT('pages.chatSidebar.folder_order_unavailable')}
-            message={folderSortError}
-            messagePlacement="below"
-            footer={i18nT('pages.chatSidebar.folder_order_unavailable_detail_picker_ask')}
-            className="mb-1.5"
-            testId="folder-suggestion-order-unavailable"
-          />
+          <Glass variant="chip" thickness="thick" radius={COMPOSER_RADIUS} className="glass-danger mb-1.5 px-4 pb-2.5">
+            <ErrorNotice
+              nested
+              title={i18nT('pages.chatSidebar.folder_order_unavailable')}
+              message={folderSortError}
+              footer={i18nT('pages.chatSidebar.folder_order_unavailable_detail_picker_ask')}
+              testId="folder-suggestion-order-unavailable"
+            />
+          </Glass>
         )}
             {/* Keyed by the suggestion's ts: a replacement card
                 remounts the component, so its dropdown re-prefills
@@ -208,7 +229,16 @@ export function useComposerAboveBand({
           </div>
         )}
       </AnimatePresence>
+      {tipError && (
+        <div className="pt-1.5" key="tip-load-error">
+          {/* No hand-off: this sits above the chat composer, whose draft is
+              unsaved local state the hand-off's navigation would discard. */}
+          <Glass variant="chip" thickness="thick" radius={8} className="flex px-3 py-1.5">
+            <ErrorNotice variant="inline" impact="minor" message={tipError} testId="tip-load-error" />
+          </Glass>
+        </div>
+      )}
     </>
     )
-  }, [sessionControlsError, sessionControlStatusError, chatFoldersError, sessionControls.length, folderSuggestion, activeSlot, chatFolders, folderSortMode, folderSortError, sidebarOnScreen, folderSuggestionAccept, folderSuggestionUndo, folderSuggestionDecline, folderDir, slotProject, setProject, projectLocked, activeTip, dismissTip, langGen, onSendNow])
+  }, [sessionControlsError, sessionControlStatusError, chatFoldersError, sessionControls.length, folderSuggestion, activeSlot, chatFolders, folderSortMode, folderSortError, sidebarOnScreen, folderSuggestionAccept, folderSuggestionUndo, folderSuggestionDecline, folderDir, slotProject, setProject, projectLocked, activeTip, dismissTip, tipError, langGen, onSendNow])
 }

@@ -4,7 +4,7 @@ steer arm (``_on_steer_consumed``)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kiro_crew.dashboard.chat_delivery import (
     STEER_STATE_CONSUMED,
@@ -12,6 +12,7 @@ from kiro_crew.dashboard.chat_delivery import (
     attachment_meta,
     find_written_steer_row,
     knowledge_meta,
+    queue_author_meta,
     queued_text_for_display,
     quote_meta,
 )
@@ -29,11 +30,18 @@ from kiro_crew.dashboard.chat_utils import (
 )
 from kiro_crew.dashboard.chat_utils_injected_rows import (
     AUTOMATION_STEER_META,
+    AUTOMATION_STEER_WIRE_KEY,
     REQUEUED_STEER_ROW_MID_META,
     RESOURCE_WAKE_KIND,
+    TEXT_INJECTED_META_KEY,
 )
 from kiro_crew.dashboard.session_deliver import WAKE_GENERATION
-from kiro_crew.dashboard.slot_queue_repository import RESTORED_QUEUE_KEY, RESTORED_SEND_CHOSEN_KEY
+from kiro_crew.dashboard.slot_queue_repository import (
+    RESTORED_QUEUE_KEY,
+    RESTORED_SEND_CHOSEN_KEY,
+    SOURCE_CHANNELS_KEY,
+    source_channels_of,
+)
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.chat_runner import (
@@ -279,7 +287,10 @@ def _mark_held_steers_possibly_delivered(slot: "_ChatSlot", client: object) -> N
     :func:`_requeue_unconsumed_steers` stamps such an entry as possibly
     delivered. The client knows the text it was handed, so each raw entry is
     compared through its wire form; a client without the accessor marks nothing.
+    A pending held steer the client reports unsent loses its delivered mark here
+    too (:func:`_unmark_unsent_held_steers`).
     """
+    _unmark_unsent_held_steers(slot, client)
     unanswered = getattr(client, "held_steers_possibly_delivered", None)
     if not unanswered or not isinstance(unanswered, (set, frozenset)):
         return
@@ -289,6 +300,62 @@ def _mark_held_steers_possibly_delivered(slot: "_ChatSlot", client: object) -> N
     for message in slot._pending_steers:
         if (wires.get(message, message) or "").strip() in unanswered:
             slot._steer_possibly_delivered.add(message)
+
+
+def _unmark_unsent_held_steers(slot: "_ChatSlot", client: object) -> None:
+    """Drop the delivered mark of each pending held steer *client* never sent.
+
+    A claude client buffers a steer behind an open tool call and answers True, so
+    the mark is set for text the turn may never see; a stopped turn drops that
+    buffer unwritten. Unmarked, the teardown queues the text as main does. Read
+    with :func:`_mark_held_steers_possibly_delivered`, before the turn drops its
+    client.
+    """
+    from kiro_crew.dashboard import deferred_steer
+
+    for message in deferred_steer.unsent_injected(slot, client):
+        for steer_id, text in list(slot._deferred_steer_delivered.items()):
+            if text == message:
+                slot._deferred_steer_delivered.pop(steer_id, None)
+
+
+def _tell_sender_unconfirmed(state: "DashboardState", slot: "_ChatSlot", steer_msg: str) -> None:
+    """Settle a marked steer's receipt as unconfirmed and tell its sender (best effort)."""
+    from kiro_crew.dashboard import deferred_steer
+    from kiro_crew.dashboard.session_control import (
+        SEND_DISCARD_UNCONFIRMED_STEER,
+        notify_send_origin_discarded,
+    )
+
+    deferred_steer.mark_unconfirmed(slot, steer_msg)
+    try:
+        notify_send_origin_discarded(
+            state,
+            entry_meta=slot._steer_admissions.get(steer_msg),
+            target_slot=slot,
+            text=steer_msg,
+            cause=SEND_DISCARD_UNCONFIRMED_STEER,
+        )
+    except Exception:  # noqa: BLE001 - the teardown must finish; the notice is best-effort
+        logger.warning("unconfirmed-steer notice failed (slot %s)", slot.key, exc_info=True)
+
+
+def _release_delivered_peer_steer(slot: "_ChatSlot", steer_msg: str) -> None:
+    """Drop every per-text record of a steer that is not being requeued."""
+    for name in (
+        "_steer_admissions",
+        "_steer_delivery_ids",
+        "_steer_send_ids",
+        "_steer_attachment_meta",
+        "_steer_automation",
+        "_steer_decision_strips",
+        "_steer_user_origin",
+        "_steer_channel_origin",
+        "_steer_owner_origin",
+    ):
+        getattr(slot, name).pop(steer_msg, None)
+    slot._steer_act_now.discard(steer_msg)
+    slot._steer_possibly_delivered.discard(steer_msg)
 
 
 def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> None:
@@ -316,11 +383,23 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
     steer_retract.on_turn_ending(state, slot)
     if not slot._pending_steers:
         return
-    from kiro_crew.dashboard import responsive_chat
+    from kiro_crew.dashboard import deferred_steer, responsive_chat
 
     requeued = slot._pending_steers[:]
     slot._pending_steers.clear()
     for steer_msg in reversed(requeued):
+        if steer_msg in slot._deferred_steer_delivered.values():
+            # A held peer steer marked delivered before its injection
+            # (``dashboard.deferred_steer``): the harness may have acted on it, so it
+            # is not queued back -- it never runs a second time. Its sender is told
+            # it may not have run, its receipt reads "unconfirmed", and its per-text
+            # records are released with it.
+            _tell_sender_unconfirmed(state, slot, steer_msg)
+            _release_delivered_peer_steer(slot, steer_msg)
+            continue
+        # An injected held steer that is not marked runs from the queue: its receipt
+        # says so.
+        deferred_steer.restamp(slot, steer_msg, deferred_steer.QUEUED)
         # The turn is over and never confirmed this steer, so the row persisted at
         # write time is now WRONG if it still reads as a successful injection.
         # Correct it before the queue card goes out, so the transcript and the card
@@ -395,6 +474,8 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
         _wake = _steered_wake(_nudge)
         if _nudge is not None:
             _meta[AUTOMATION_STEER_META] = {k: v for k, v in _nudge.items() if k != WAKE_GENERATION}
+            # Automation wake text is context, not the owner's words, on its own turn too.
+            _meta[TEXT_INJECTED_META_KEY] = True
         # The text already has a row: the RPC accepted it, the persisting tail
         # wrote it, and the patch above just marked it `requeued` ("runs as its
         # own message"). Name that row on the entry so the drain, after it appends
@@ -460,6 +541,16 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
         if responsive_meta is not None:
             _meta.update(responsive_meta)
             _requeue_user_origin = True
+        # When it was sent rides the entry, not its meta (``dequeue_waiting_run``).
+        _sent = _meta.pop(responsive_chat.SENT_KEY, None)
+        # A channel hand-off's admission names the channels admission judges the
+        # text by (``channel_handoff``). They belong on the entry, not its meta,
+        # which the drain unions onto the row, and are on it when it joins the queue.
+        _source_channels = source_channels_of(_meta)
+        _meta.pop(SOURCE_CHANNELS_KEY, None)
+        _channels: dict[str, Any] = (
+            {"source_channels": _source_channels} if _source_channels else {}
+        )
         qid = slot.queue_insert(
             0,
             steer_msg,
@@ -467,6 +558,7 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
             directive_user_origin=_requeue_user_origin,
             directive_channel_origin=_channel,
             directive_owner_origin=_owner and _requeue_user_origin,
+            **_channels,
         )
         if _wake is not None:
             # The turn this entry drains into carries the loop's wake, so its fault
@@ -482,6 +574,7 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
         if responsive_chat.forget_steer(slot, steer_msg):
             entry = next(item for item in slot._queue if item["id"] == qid)
             entry[responsive_chat.RESPONSIVE_KEY] = True
+            entry[responsive_chat.SENT_KEY] = _sent
             entry["_responsive_protected"] = True
             responsive_chat.remember_row(
                 slot,
@@ -518,6 +611,7 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
                 # the human's own words stay as typed, anyone else's are redacted.
                 **quote_meta(_meta, user_origin=_requeue_user_origin and not _channel),
                 **knowledge_meta(_meta),
+                **queue_author_meta(_meta),
             }
             from kiro_crew.dashboard.chat_delivery import normalize_send_id
 
@@ -528,6 +622,10 @@ def _requeue_unconsumed_steers(state: "DashboardState", slot: "_ChatSlot") -> No
             # card (matched by `queue_id`) can tie its row to the steer row. A
             # card only: the entry and the row it drains into never carry it.
             _push_meta["requeuedSteer"] = True
+            if _nudge is not None:
+                # Automation text: a crewmate chat must not draw its card as the
+                # person's own bubble (`queue_entry_view` tags a listed entry alike).
+                _push_meta[AUTOMATION_STEER_WIRE_KEY] = True
             _push["meta"] = _push_meta
             from kiro_crew.dashboard import responsive_chat as _rc
 
@@ -586,8 +684,8 @@ _QUEUE_KIND_ACTORS: dict[str, str] = {
     SUBAGENT_COMPLETION_KIND: "subagent",
     MCP_APP_MESSAGE_KIND: "app",
     RESOURCE_WAKE_KIND: "resource",
-    # A re-routed automation refusal is the monitor subsystem talking, so the
-    # turn it rides is attributed to the autonudge actor, never the person.
+    # A re-routed automation or person-only refusal is the runtime talking, so
+    # the turn it rides is attributed to the autonudge actor, never the person.
     AUTOMATION_NOTICE_KIND: "autonudge",
 }
 
@@ -595,14 +693,19 @@ _QUEUE_KIND_ACTORS: dict[str, str] = {
 def _actor_for_queue_items(items: "list[dict]") -> str:
     """The turn actor the consumed queue entries name, or ``""`` for none.
 
-    First mapped kind wins, then a stamped actor. A merge run never mixes them --
-    it stops AT a system injection (``_dequeue_next_message``), so a merged batch
-    is either all plain user messages or one injection alone.
+    First mapped kind or requeued automation steer wins, then a stamped actor. A
+    merge run never mixes them -- it stops AT a system injection or an automation
+    steer (``_dequeue_next_message``), so a merged batch is either all plain user
+    messages or one such entry alone.
     """
     for item in items:
         actor = _QUEUE_KIND_ACTORS.get(item.get("kind", ""))
         if actor:
             return actor
+        # A work-ledger wake the running turn never took is the loop's own wake,
+        # as its unsteered fire is. An edit drops the mark, so edited words stay the editor's.
+        if isinstance((item.get("meta") or {}).get(AUTOMATION_STEER_META), dict):
+            return "autonudge"
     for item in items:
         stamped = _stamped_turn_actor(item)
         if isinstance(stamped, str) and stamped in crew_log_emit.ACTORS:

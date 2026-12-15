@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
-import os
 import re
 import secrets
 import shutil
@@ -22,6 +21,7 @@ from pathlib import Path
 from aiohttp import web
 
 from kiro_crew import edition, platform_compat
+from kiro_crew.atomic_write import rename_with_retry
 from kiro_crew.dashboard.handlers._shared import _get_skills
 from kiro_crew.discovery_featured import featured_entries
 from kiro_crew.extension_governance import extensions_off, skill_package_denied
@@ -269,7 +269,9 @@ async def api_skills_discover(request: web.Request) -> web.Response:
     local_keys = {s["key"] for s in all_skills}
 
     if featured:
-        search_response = _featured_response(registry, provider_filter, limit)
+        search_response = await asyncio.to_thread(
+            _featured_response, registry, provider_filter, limit
+        )
     else:
         search_response = await registry.search_with_outcomes(
             query, provider=provider_filter, limit=limit
@@ -321,7 +323,7 @@ async def api_skills_discover(request: web.Request) -> web.Response:
             }
         )
 
-    active_providers = registry.available_provider_names
+    active_providers = await asyncio.to_thread(lambda: registry.available_provider_names)
     provider_outcomes = []
     for outcome in search_response.provider_outcomes:
         entry = {
@@ -515,7 +517,7 @@ async def api_skills_discover_install(request: web.Request) -> web.Response:
 
     registry = await asyncio.to_thread(_get_registry)
     provider = registry.get(provider_name)
-    if provider is None or not provider_available(provider):
+    if provider is None or not await asyncio.to_thread(provider_available, provider):
         return web.json_response(
             {
                 "error": f"Provider '{provider_name}' is not available",
@@ -770,21 +772,21 @@ async def api_skills_discover_install(request: web.Request) -> web.Response:
                 old = stage.with_name(stage.name + ".old")
                 aside_is_link = platform_compat.is_link_or_junction(skill_dir)
                 if aside_is_link:
-                    # Moved aside, never followed: os.rename renames the link
+                    # Moved aside, never followed: the rename moves the link
                     # itself, so a failed publish below puts it back unchanged.
                     logger.warning("Replacing linked skill dir: %s", skill_dir)
-                    os.rename(skill_dir, old)
+                    rename_with_retry(skill_dir, old)
                     aside = old
                 # No-replace publish: without consent an existing install (even empty) stays.
                 elif overwrite and skill_dir.exists():
-                    os.rename(skill_dir, old)
+                    rename_with_retry(skill_dir, old)
                     aside = old
                 platform_compat.publish_dir_noreplace(stage, skill_dir)
             except BaseException:
                 # Put the old install back first; a failed restore must not mask the error.
                 try:
                     if aside is not None and not skill_dir.exists():
-                        os.rename(aside, skill_dir)
+                        rename_with_retry(aside, skill_dir)
                 except OSError:
                     logger.warning("Could not restore previous install of %s", key)
                 finally:
@@ -963,7 +965,7 @@ async def api_skills_discover_preview(request: web.Request) -> web.Response:
 
     registry = await asyncio.to_thread(_get_registry)
     provider = registry.get(provider_name)
-    if provider is None or not provider_available(provider):
+    if provider is None or not await asyncio.to_thread(provider_available, provider):
         return web.json_response(
             {
                 "error": f"Provider '{provider_name}' is not available",

@@ -23,11 +23,11 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
-from kiro_crew.atomic_write import atomic_write, fsync_dir
+from kiro_crew.atomic_write import atomic_write, fsync_dir, read_bytes_with_retry
 from kiro_crew.platform_compat import file_lock, restrict_to_owner
 from kiro_crew.secrets import items as _items
 from kiro_crew.secrets.items import ITEM_TYPE_SECRET
@@ -94,6 +94,33 @@ def entry_item_type(entry: Any) -> str:
         if isinstance(item_type, str) and item_type:
             return item_type
     return ITEM_TYPE_SECRET
+
+
+def parse_rotate_by(value: object) -> Optional[str]:
+    """*value* when it is a calendar date written ``YYYY-MM-DD``, else None.
+
+    The date an owner means to rotate an entry by. It is advisory metadata the
+    Secrets panel flags once it has passed; nothing reads it to refuse a use.
+    """
+    if not isinstance(value, str) or len(value) != 10 or value[4] != "-" or value[7] != "-":
+        return None
+    if not all(c in "0123456789" for c in value[:4] + value[5:7] + value[8:]):
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
+
+
+def entry_rotate_by(entry: Any) -> Optional[str]:
+    """The rotate-by date a stored entry carries, or None when it has none.
+
+    The date sits in the clear beside the ciphertext, as ``updated_at`` does, so
+    a listing reads it without decrypting. It is not bound into the AAD: a
+    hand-edit can change when the panel flags the entry, never what it holds.
+    """
+    return parse_rotate_by(entry.get("rotate_by")) if isinstance(entry, dict) else None
 
 
 #: How many names :meth:`SecretVault.add_item_under_free_name` tries before it gives up.
@@ -267,8 +294,22 @@ class SecretVault:
             out.append(row)
         return out
 
+    def rotate_by_dates(self) -> dict[str, str]:
+        """``name -> rotate-by date`` for every entry that carries one. Read without decrypting."""
+        dates: dict[str, str] = {}
+        for name, entry in self._load_entries().items():
+            rotate_by = entry_rotate_by(entry)
+            if rotate_by is not None:
+                dates[name] = rotate_by
+        return dates
+
     async def set_item_with_revision(
-        self, name: str, item_type: str, fields: Mapping[str, Any]
+        self,
+        name: str,
+        item_type: str,
+        fields: Mapping[str, Any],
+        *,
+        rotate_by: Optional[str] = None,
     ) -> str:
         """Store a typed item under *name*; return the :func:`entry_revision` written.
 
@@ -281,11 +322,19 @@ class SecretVault:
         nothing is written). A ``secret`` item is stored exactly as
         :meth:`set_with_revision` stores a value, so the two write paths produce
         the same entry.
+
+        *rotate_by*, a date :func:`parse_rotate_by` accepts, is stored beside the
+        ciphertext. Without one the entry carries none, so a new value saved
+        without a date clears the previous entry's date.
         """
         async with self._lock:
-            return await asyncio.to_thread(self._set_item_sync, name, item_type, dict(fields))
+            return await asyncio.to_thread(
+                self._set_item_sync, name, item_type, dict(fields), parse_rotate_by(rotate_by)
+            )
 
-    def _set_item_sync(self, name: str, item_type: str, fields: dict[str, Any]) -> str:
+    def _set_item_sync(
+        self, name: str, item_type: str, fields: dict[str, Any], rotate_by: Optional[str] = None
+    ) -> str:
         from cryptography.exceptions import InvalidTag  # see _encrypt_entry
 
         written: dict[str, str] = {}
@@ -304,6 +353,8 @@ class SecretVault:
                 merged = _items.keep_absent_fields(item_type, fields, prior)
             plaintext = _items.encode_item(item_type, merged)
             entry = self._encrypt_entry(name, plaintext.encode("utf-8"), item_type)
+            if rotate_by is not None:
+                entry["rotate_by"] = rotate_by
             written.update(entry)
             return {**entries, name: entry}
 
@@ -363,7 +414,8 @@ class SecretVault:
 
         Like :meth:`get`, this is lock-free by design: ``_load_entries`` reads
         the store atomically (writers commit via ``os.replace``, so a torn read
-        is impossible), and the key file is immutable once created. All names
+        is impossible, and the Windows window in which a read cannot open the
+        file during that replace is retried), and the key file is immutable once created. All names
         resolve against the SAME on-disk snapshot, which is the intended
         behaviour for a single spawn.
 
@@ -800,7 +852,10 @@ class SecretVault:
         if not self._store_exists():
             return {}
 
-        raw = self._store_path.read_text(encoding="utf-8")
+        # On Windows a read that meets a writer's ``os.replace`` in flight fails
+        # with ``PermissionError``; the helper retries that one sharing-violation
+        # window off the event loop and leaves every other failure as it is.
+        raw = read_bytes_with_retry(self._store_path).decode("utf-8")
         envelope = json.loads(raw)
 
         # A corrupt / hand-edited store can carry a non-object top-level value

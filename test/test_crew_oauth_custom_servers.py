@@ -190,14 +190,16 @@ def test_a_custom_sign_in_runs_end_to_end_on_the_owners_port_and_refreshes(vendo
         assert asked == [(port, "/callback")] and "runner" not in crew_oauth_dcr._listener
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
         assert query["redirect_uri"] == [f"http://localhost:{port}/callback"]
-        async with aiohttp.ClientSession() as s:
-            params = {"state": query["state"][0], "code": "c"}
-            target = f"http://127.0.0.1:{sign_in.bound_port}/callback"
-            async with s.get(target, params=params) as r:
-                assert r.status == 200
+        finish = asyncio.ensure_future(sign_in.finish())
         try:
-            await sign_in.finish()
+            async with aiohttp.ClientSession() as s:
+                params = {"state": query["state"][0], "code": "c"}
+                target = f"http://127.0.0.1:{sign_in.bound_port}/callback"
+                async with s.get(target, params=params) as r:
+                    assert r.status == 200
+            await asyncio.wait_for(finish, 30)
         finally:
+            finish.cancel()
             await sign_in.shutdown()
         return await crew_oauth.access_token(key, force=True)
 
@@ -238,7 +240,7 @@ def test_a_query_string_never_reaches_the_resource_or_the_audit(vendor, monkeypa
     import kiro_crew.security.exfil_oauth as exfil_oauth
 
     monkeypatch.setattr(
-        exfil_oauth, "_emit_oauth_discovered_endpoint_event", lambda h, p, u: audited.append(u)
+        exfil_oauth, "_emit_oauth_discovered_endpoint_event", lambda h, p, u, s: audited.append(u)
     )
     exfil_oauth._OAUTH_DISCOVERED_ENDPOINTS.clear()
     raw = MCP + "?api_key=SECRET"
@@ -464,15 +466,17 @@ def _signed_in_with(vendor, client_id, token_answer):
         sign_in = crew_oauth.SignIn(crew_oauth.custom_key("acme", MCP), (), custom)
         url = await sign_in.start()
         state = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
-        async with aiohttp.ClientSession() as s:
-            target = f"http://127.0.0.1:{sign_in.bound_port}/callback"
-            async with s.get(target, params={"state": state, "code": "c"}) as r:
-                assert r.status == 200
+        finish = asyncio.ensure_future(sign_in.finish())
         try:
-            await sign_in.finish()
+            async with aiohttp.ClientSession() as s:
+                target = f"http://127.0.0.1:{sign_in.bound_port}/callback"
+                async with s.get(target, params={"state": state, "code": "c"}) as r:
+                    assert r.status == 200
+            await asyncio.wait_for(finish, 30)
         except CrewOAuthError as exc:
             return exc.code
         finally:
+            finish.cancel()
             await sign_in.shutdown()
         return None
 
@@ -567,7 +571,9 @@ def discovered_slack(monkeypatch):
     monkeypatch.setattr(exfil_oauth, "_emit_oauth_discovered_endpoint_event", lambda *a: None)
     monkeypatch.setattr(exfil_oauth, "_OAUTH_DISCOVERED_ENDPOINTS", {})
     parts = urllib.parse.urlsplit(AS_DOC["authorization_endpoint"])
-    assert record_discovered_oauth_endpoint(parts.hostname, parts.path, mcp_url=MCP)
+    assert record_discovered_oauth_endpoint(
+        parts.hostname, parts.path, mcp_url=MCP, server_name="acme"
+    )
 
 
 def _plan(client_id: str, registered: bool = True) -> crew_oauth_dcr.Plan:
@@ -597,9 +603,9 @@ def test_crews_registered_client_id_passes_only_on_its_own_sign_in(discovered_sl
     from kiro_crew.security import oauth_url_contains_credential
 
     url = _link(("client_id", DCR_ID))
-    assert not oauth_url_contains_credential(crew_oauth._vetted_link(url, _plan(DCR_ID)))
+    assert not oauth_url_contains_credential(crew_oauth._vetted_link(url, _plan(DCR_ID)), "acme")
     # The ACP banner path reads the same link whole and still refuses it.
-    assert oauth_url_contains_credential(url)
+    assert oauth_url_contains_credential(url, "acme")
 
 
 @pytest.mark.parametrize(
@@ -620,7 +626,7 @@ def test_everything_but_crews_own_client_id_is_still_scanned(discovered_slack, p
     from kiro_crew.security import oauth_url_contains_credential
 
     vetted = crew_oauth._vetted_link(_link(*pairs), _plan(DCR_ID, registered))
-    assert oauth_url_contains_credential(vetted)
+    assert oauth_url_contains_credential(vetted, "acme")
 
 
 def test_a_custom_server_with_a_long_dcr_client_id_reaches_consent(vendor, monkeypatch):

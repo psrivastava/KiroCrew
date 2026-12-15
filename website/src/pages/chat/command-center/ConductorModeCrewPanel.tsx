@@ -6,10 +6,11 @@
  *  number comes from reads the dashboard already makes: the crew list route,
  *  the work-ledger board, the session summary (GET only), the live slot rows
  *  and the pending question cards. No model call. */
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, ArrowDown, Check, ChevronLeft, ChevronRight, Loader, Loader2, MessageCircleQuestionMark, MessageSquare, Pause, PencilLine, CircleStop, X } from 'lucide-react'
+import { AlertTriangle, ArrowDown, Check, ChevronLeft, ChevronRight, Loader, Loader2, MessageCircleQuestionMark, MessageSquare, Pause, PencilLine, CircleStop, EyeOff, X } from 'lucide-react'
 import { safeGetItem, safeSetItem } from '../../../utils/safeStorage'
+import { CREW_PANEL_VIEW_EVENT, takeCrewPanelView, useCrewPanelView } from './crewPanelView'
 import { useCrewBack, type CrewBack } from '../../../components/crew/useCrewBack'
 import { api } from '../../../api/client'
 import type { CrewWorker, ConductorModeRun } from '../../../types'
@@ -20,30 +21,36 @@ import { artifactEntries } from '../../crewBoardRows'
 import { fmtList, fmtRelative } from '../../../i18n/format'
 import { fmtMinutes } from '../../../lib/crewWork'
 import ErrorNotice from '../../../components/ErrorNotice'
-import { isNotFoundError } from '../../../api/apiError'
+import TruncatedText from '../../../components/TruncatedText'
+import { isNotFoundError, isPermissionRefusal } from '../../../api/apiError'
 import { errMessage } from '../../../utils/thunkError'
+import { reportForError } from '../../../utils/errorReport'
 import { closeActivityPanel, pendingQuestionFor } from '../../../store/chatSlice'
 import { useAppDispatch, useAppSelector, useAppStore } from '../../../store'
 import { useIsMobile } from '../../../hooks/useIsMobile'
 import { i18nT } from '../../../i18n/t'
+import { registerModuleStateReset } from '../../../lib/moduleStateReset'
 import { CrewStatusDot } from '../../../components/crew/CrewModeMarks'
 import CrewApprovalCards, { crewApprovalRequests } from '../../../components/crew/CrewApprovalCards'
 import { crewRouteNotServed, crewSubDispatcher, crewWorkerGroup, mergeCrewWorkers, searchCrewWorkers } from '../../../lib/crewWorkers'
 import { fmtRelativeTime } from '../sessionOrder'
-import { CREW_FINISHED_OPEN_KEY, CREW_WORKER_SEARCH_MIN, CrewPanelBack, CrewWorkerSearch, openCrewSession, reopenCrewWorker, useCrewWorkerQuery, useCrewWorkers, useLiveCrewWorkers } from './CrewWorkerList'
+import { CREW_FINISHED_OPEN_KEY, CREW_WORKER_SEARCH_MIN, CrewPanelBack, CrewShowOlder, CrewWorkerSearch, CrewWorkerSortSwitch, openCrewSession, reopenCrewWorker, useCrewWorkerQuery, useCrewWorkerSort, useCrewWorkers, type CrewWorkerSort, useLiveCrewWorkers } from './CrewWorkerList'
 import { usePersistedBool } from '../../../hooks/usePersistedBool'
 import { RadioChipGroup, radioChip } from '../../../components/RadioChipGroup'
 import { useCrewMode } from '../../../hooks/usePreviewFlag'
 import { CrewMemberContinue, CrewPauseRow } from './CrewPauseControl'
+import { turnRunning } from '../sessionLane'
 import { conductorModeRunState, type ConductorModeRunState } from '../../../lib/conductorModeRun'
+import { ItemGuidanceChip, WorkerGuidanceChip } from '../../../components/crew/WorkerGuidanceChip'
 
 export interface ConductorModeCounts { total: number; done: number; running: number; approvals: number; questions: number }
 
-export function conductorModeCounts(workers: readonly CrewWorker[], approvals: number, questions: number): ConductorModeCounts {
+/** `closedOmitted`: the closed workers the list answer left out, all done. */
+export function conductorModeCounts(workers: readonly CrewWorker[], approvals: number, questions: number, closedOmitted = 0): ConductorModeCounts {
   const g = workers.map(crewWorkerGroup)
   return {
-    total: workers.length,
-    done: g.filter(x => x === 'done').length,
+    total: workers.length + closedOmitted,
+    done: g.filter(x => x === 'done').length + closedOmitted,
     running: g.filter(x => x === 'working').length,
     approvals,
     questions,
@@ -51,6 +58,12 @@ export function conductorModeCounts(workers: readonly CrewWorker[], approvals: n
 }
 
 /** Names joined for a sentence, in the active locale ("A, B and C"). */
+/** Whether the lead's own turn runs (the Pause row's "Lead working"): a turn
+ *  waiting in fair admission has not started. */
+export function leadTurnRunning(slots: readonly { key: string; running?: boolean; admission_queued?: boolean }[], root: string): boolean {
+  return turnRunning(slots.find(s => s.key === root))
+}
+
 function joinNames(names: string[]): string {
   return fmtList(names)
 }
@@ -114,8 +127,19 @@ export interface CrewTreeNode {
 /** The crew as ONE tree, finished and unfinished members together, each lead
  *  followed by its own crew in the given order. A member whose lead is not in
  *  the list is a top-level row, never indented under nothing. Cycle safe: a
- *  member only reachable through a cycle starts a tree of its own. */
-export function crewTree(workers: readonly CrewWorker[], root: string): CrewTreeNode[] {
+ *  member only reachable through a cycle starts a tree of its own.
+ *  `sort` orders every set of siblings by creation time (`default` keeps the
+ *  list's order); a member with no creation time follows the ones that have one. */
+export function crewTree(workers: readonly CrewWorker[], root: string, sort: CrewWorkerSort = 'default'): CrewTreeNode[] {
+  if (sort !== 'default') {
+    const sign = sort === 'newest' ? -1 : 1
+    // Array#sort is stable: equal and unknown times keep the list's order.
+    workers = [...workers].sort((a, b) => {
+      const x = a.created_at || 0, y = b.created_at || 0
+      if (!x || !y) return x ? -1 : y ? 1 : 0
+      return sign * (x - y)
+    })
+  }
   const keys = new Set(workers.map(w => w.key))
   const kids = new Map<string, CrewWorker[]>()
   const tops: CrewWorker[] = []
@@ -191,18 +215,54 @@ export function readCrewBoardExpanded(): Record<string, boolean> {
   }
 }
 
+/** Where the milestones the person hid from the Status list are kept:
+ *  `{ root: [item_id, ...] }`, per browser. Only the list forgets them: the work
+ *  ledger keeps every item, a closed one is never written again. */
+export const CONDUCTOR_MILESTONES_REMOVED_KEY = 'mc-conductor-milestones-removed'
+
+/** The stored hidden ids per root, or none when the value is unusable. */
+export function readRemovedMilestones(): Record<string, string[]> {
+  try {
+    const raw = safeGetItem(CONDUCTOR_MILESTONES_REMOVED_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return Object.fromEntries(Object.entries(parsed)
+      .filter(([k, v]) => k !== '' && Array.isArray(v))
+      .map(([k, v]) => [k, (v as unknown[]).filter((id): id is string => typeof id === 'string' && id !== '')]))
+  } catch {
+    return {}
+  }
+}
+
+/** Only a milestone closed without being accepted can be hidden from the list. */
+export function milestoneRemovable(item: WorkBoardItem): boolean {
+  return item.terminal && item.state !== 'accepted'
+}
+
 /** A row's open state: the person's choice, else open at the top level or on
  *  the path to the member on screen (`onPath`). */
 export function crewRowOpen(choices: Readonly<Record<string, boolean>>, n: CrewTreeNode, onPath = false): boolean {
   return choices[n.w.key] ?? (n.depth === 0 || onPath)
 }
 
-/** First sentence of a long text, for one-line headers. */
+/** First sentence of a long text, for one-line headers. Remembered per text:
+ *  the panel asks again for every board item on every live update, and a
+ *  summary rarely changes. Dropped whole past `FIRST_SENTENCE_CACHE_MAX`. */
 export function firstSentence(text: string): string {
-  const t = (text || '').replace(/\s+/g, ' ').trim()
+  const key = text || ''
+  const cached = firstSentenceCache.get(key)
+  if (cached !== undefined) return cached
+  const t = key.replace(/\s+/g, ' ').trim()
   const m = t.match(/^(.+?[.!?。！？])(\s|$)/)
-  return (m ? m[1] : t)
+  const sentence = m ? m[1] : t
+  if (firstSentenceCache.size >= FIRST_SENTENCE_CACHE_MAX) firstSentenceCache.clear()
+  firstSentenceCache.set(key, sentence)
+  return sentence
 }
+const FIRST_SENTENCE_CACHE_MAX = 2000
+const firstSentenceCache = new Map<string, string>()
+registerModuleStateReset(() => firstSentenceCache.clear())
 
 /** "Done when": ONE checkable sentence from the items' acceptance. A single
  *  machine-checkable kind (PRs merged, PR checks, files) names it, with the
@@ -302,7 +362,9 @@ export function milestoneState(item: WorkBoardItem, waiting: boolean): Milestone
   // session working again reads as running even after an earlier "done"
   // report. A report counts only until the conductor decides on it
   // (`decided_at` at or after the report hands it back).
-  if (item.state === 'accepted') return 'done'
+  // A comment on a doc an accepted milestone made wakes its session again; while
+  // that session works or waits on an approval, the row says so instead of done.
+  if (item.state === 'accepted') return waiting ? 'needs_you' : item.alive === 'running' ? 'running' : 'done'
   if (item.terminal) return 'not_done'
   const open = item.status === 'progress' || item.status === 'blocked' || item.status === 'question'
   // Needs you only when the person must act: a pending approval of the item's
@@ -350,8 +412,30 @@ export function discussionOf(item: WorkBoardItem): WorkDiscussion | null {
   return item.state === 'open' && d && typeof d === 'object' && typeof d.phase === 'string' && d.phase ? d : null
 }
 
-/** A thread link the board may draw: the server's own LINKABLE rule. */
-const THREAD_LINK = /^(?:https?:\/\/|\/(?:artifacts|chat|schedule|capabilities|settings)\b)/
+/** The talk is live: still talking or checking, and its host's turn runs it. A
+ *  discussing row is already open, not stale and its worker still there. */
+export function talkLive(item: WorkBoardItem, d: WorkDiscussion): boolean {
+  return (d.phase === 'talking' || d.phase === 'checking') && item.alive === 'running'
+}
+
+type TalkRound = { round: number; lines: [string, string][] }
+
+/** The rounds a report carried, oldest first, each with its non-empty lines. An
+ *  older report has none, and the panel then shows its latest lines instead. */
+function talkRounds(d: WorkDiscussion): TalkRound[] {
+  const raw = Array.isArray(d.rounds) ? d.rounds : []
+  return raw
+    .filter(r => r && typeof r === 'object' && Number.isFinite(Number(r.round)))
+    .map(r => ({
+      round: Number(r.round),
+      lines: (Array.isArray(r.lines) ? r.lines : [])
+        .filter(l => l && typeof l === 'object')
+        .map(l => [String(l.who || ''), String(l.text || '')] as [string, string])
+        .filter(([who, text]) => who || text),
+    }))
+    .filter(r => r.lines.length)
+    .sort((a, b) => a.round - b.round)
+}
 
 function minutesBetween(a: string | null | undefined, b: string | number | null | undefined): number {
   const ta = a ? Date.parse(a) : NaN
@@ -378,17 +462,22 @@ const STATE_ICON: Record<MilestoneState, JSX.Element> = {
 /** A text that wraps, a long word (a SHA, a path) included, instead of being cut. */
 const WRAP = 'min-w-0 [overflow-wrap:anywhere]'
 
-function MilestoneRow({ item, state, waitingOn, now, onOpen }: { item: WorkBoardItem; state: MilestoneState; waitingOn: string; now: number; onOpen?: () => void }) {
+function MilestoneRow({ item, state, waitingOn, now, onOpen, onRemove }: { item: WorkBoardItem; state: MilestoneState; waitingOn: string; now: number; onOpen?: () => void; onRemove?: () => void }) {
   let sub: JSX.Element | string = ''
   const talk = state === 'discussing' ? discussionOf(item) : null
   if (talk) {
     const mins = Number(talk.minutes) || 0
+    const live = talkLive(item, talk)
     const text = [
-      i18nT('components.crewMode.conductor_mode_ms_discussing'),
+      i18nT(talk.phase === 'done' ? 'components.crewMode.conductor_mode_ms_talk_done' : 'components.crewMode.conductor_mode_ms_discussing'),
       i18nT('components.crewMode.conductor_mode_ms_discussing_round', { round: Number(talk.round) || 0 }),
       ...(mins > 0 ? [fmtMinutes(mins)] : []),
     ].join(' · ')
-    sub = <span className={WRAP} title={text} data-testid="conductor-mode-discussing">{text}</span>
+    sub = <>
+      {/* Live only while its host's turn runs the talk: a done, idle or stale one shows no dot. */}
+      {live && <span role="img" aria-label={i18nT('components.crewMode.conductor_mode_ms_talk_live')} title={i18nT('components.crewMode.conductor_mode_ms_talk_live')} className="shrink-0 self-center inline-block w-2 h-2 rounded-full bg-[var(--aim)] motion-safe:animate-pulse" data-testid="conductor-mode-talk-live" />}
+      <span className={WRAP} title={text} data-testid="conductor-mode-discussing">{text}</span>
+    </>
   } else if (state === 'done') {
     const link = artifactEntries(item).find(([, v]) => /^https?:\/\//.test(v))
     sub = <>
@@ -433,6 +522,8 @@ function MilestoneRow({ item, state, waitingOn, now, onOpen }: { item: WorkBoard
     // A worker idle inside its own loop reads one way, typed: "In progress · PR #N".
     const text = state === 'needs_you' ? waitingOn
       : state === 'running' && item.alive !== 'running' && item.pr != null ? `${i18nT('components.crewMode.conductor_mode_ms_running')} ${i18nT('components.crewMode.conductor_mode_ms_pr', { n: item.pr })}`
+      // An accepted milestone's summary is its done report, so a woken one says only Running.
+      : state === 'running' && item.state === 'accepted' ? i18nT('components.crewMode.conductor_mode_ms_running')
       : state === 'running' ? (firstSentence(item.summary) || i18nT('components.crewMode.conductor_mode_ms_running'))
         : i18nT('components.crewMode.conductor_mode_ms_not_started')
     sub = <span className={WRAP} title={text}>{text}</span>
@@ -449,10 +540,20 @@ function MilestoneRow({ item, state, waitingOn, now, onOpen }: { item: WorkBoard
         {onOpen
           ? <button type="button" onClick={onOpen} data-testid="conductor-mode-milestone-open" className={`block max-w-full text-left text-[13px] font-medium [overflow-wrap:anywhere] hover:underline ${state === 'next' ? 'text-muted' : 'text-text'}`}>{item.title}</button>
           : <span className={`block text-[13px] font-medium [overflow-wrap:anywhere] ${state === 'next' ? 'text-muted' : 'text-text'}`}>{item.title}</span>}
+        <ItemGuidanceChip guidance={item.guidance} />
         <span className={`flex flex-wrap items-baseline gap-x-1 min-w-0 text-[12px] ${state === 'needs_you' ? 'crew-tone-warn' : 'text-muted'}`}>{sub}</span>
         {talk && <DiscussionDetail id={item.item_id} d={talk} />}
       </div>
       <span className={`shrink-0 text-[11px] tabular-nums mt-0.5 ${state === 'running' ? 'conductor-mode-accent font-medium' : 'text-muted'}`}>{right}</span>
+      {/* A milestone that was not done can be hidden from the list; the ledger keeps it.
+          The visible word says it only hides, so it never reads as a delete. */}
+      {onRemove && (
+        <button type="button" onClick={onRemove} data-testid="conductor-mode-milestone-remove"
+          aria-label={i18nT('components.crewMode.conductor_mode_ms_hide_hint', { t: clip(item.title, 70) })} title={i18nT('components.crewMode.conductor_mode_ms_hide_hint', { t: clip(item.title, 70) })}
+          className="shrink-0 inline-flex items-center gap-1 h-6 px-1.5 -my-0.5 rounded-md text-[11px] text-muted hover:text-text hover:bg-bg-hover">
+          <EyeOff size={12} aria-hidden="true" />{i18nT('components.crewMode.conductor_mode_ms_hide')}
+        </button>
+      )}
     </li>
   )
 }
@@ -473,9 +574,29 @@ function TalkSection({ label, rows }: { label: string; rows: (string | [string, 
   )
 }
 
+/** The talk round by round, in place: each round's one short line a participant. */
+function TalkRounds({ rounds }: { rounds: TalkRound[] }) {
+  return (
+    <div className="mt-1.5 first:mt-0" data-testid="conductor-mode-talk-rounds">
+      <div className="text-[10.5px] font-semibold text-muted">{i18nT('components.crewMode.conductor_mode_talk_rounds')}</div>
+      <ol className="text-text">
+        {rounds.map(r => (
+          <li key={r.round} className="mt-1 first:mt-0.5" data-testid="conductor-mode-talk-round">
+            <div className="text-[11px] font-medium text-muted">{i18nT('components.crewMode.conductor_mode_ms_discussing_round', { round: r.round })}</div>
+            <ul className="pl-2.5 border-l border-[color-mix(in_srgb,var(--muted)_35%,transparent)]">
+              {r.lines.map(([who, text], n) => <li key={n} className={WRAP}>{who && <b className="font-semibold">{who}</b>}{who && text ? ': ' : ''}{text}</li>)}
+            </ul>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}
+
 /** The discussing row's counts and, behind a toggle, what the discussion holds:
- *  direction, agreed, disputed with each side, being checked, the latest lines and
- *  the thread link. A question for the person is the Needs your input card's, not this. */
+ *  direction, agreed, disputed with each side, being checked, and the talk round by
+ *  round (an older report's latest lines instead). It opens in place: no new page.
+ *  A question for the person is the Needs your input card's, not this. */
 function DiscussionDetail({ id, d }: { id: string; d: WorkDiscussion }) {
   const [open, setOpen] = useState(false)
   const list = <T,>(v: T[] | undefined): T[] => (Array.isArray(v) ? v : [])
@@ -483,7 +604,7 @@ function DiscussionDetail({ id, d }: { id: string; d: WorkDiscussion }) {
   const checking = list(d.checking).filter(x => typeof x === 'string')
   const disputed = list(d.disputed).filter(x => x && typeof x === 'object')
   const recent = list(d.recent).filter(x => x && typeof x === 'object')
-  const thread = typeof d.thread === 'string' && d.thread.length <= 2048 && THREAD_LINK.test(d.thread) ? d.thread : ''
+  const rounds = talkRounds(d)
   const panelId = `conductor-mode-talk-${id.replace(/[^A-Za-z0-9_-]/g, '_')}`
   return (
     <div className="text-[12px]" data-testid="conductor-mode-talk">
@@ -496,8 +617,9 @@ function DiscussionDetail({ id, d }: { id: string; d: WorkDiscussion }) {
         <TalkSection label={i18nT('components.crewMode.conductor_mode_talk_agreed')} rows={agreed} />
         <TalkSection label={i18nT('components.crewMode.conductor_mode_talk_disputed')} rows={disputed.map(x => [String(x.point || ''), String(x.sides || '')] as [string, string])} />
         <TalkSection label={i18nT('components.crewMode.conductor_mode_talk_checking')} rows={checking} />
-        <TalkSection label={i18nT('components.crewMode.conductor_mode_talk_recent')} rows={recent.map(x => [String(x.who || ''), String(x.text || '')] as [string, string])} />
-        {thread && <a className="mt-1.5 inline-block text-[11px] conductor-mode-accent hover:underline" href={thread} target="_blank" rel="noreferrer" title={thread} data-testid="conductor-mode-talk-thread">{i18nT('components.crewMode.conductor_mode_talk_thread')}</a>}
+        {rounds.length
+          ? <TalkRounds rounds={rounds} />
+          : <TalkSection label={i18nT('components.crewMode.conductor_mode_talk_recent')} rows={recent.map(x => [String(x.who || ''), String(x.text || '')] as [string, string])} />}
       </div>
     </div>
   )
@@ -545,14 +667,19 @@ function RunLine({ state, run }: { state: ConductorModeRunState; run: ConductorM
  *  count and its subtree's needs-you and running counts, with the sidebar's glyphs.
  *  `gutter` keeps childless rows aligned beside rows that have a chevron.
  *  `pausedIn` (the paused root) marks a member Pause all stopped: its card shows
- *  "Paused" and its own Continue instead of the status dot. */
-function MemberRow({ node, open, gutter, onToggle, onOpen, current, pausedIn }: {
+ *  "Paused" and its own Continue instead of the status dot. Under a Newest or
+ *  Oldest `sort` the card's time is when the member started, the time the list is
+ *  ordered by; otherwise, or with no creation time, its last activity. */
+function MemberRow({ node, open, gutter, onToggle, onOpen, current, pausedIn, sort }: {
   node: CrewTreeNode; open: boolean; gutter: boolean; onToggle?: () => void
   /** Absent on a remote crew's row: its key names no session here to open. */
   onOpen?: () => void
-  current: boolean; pausedIn?: string
+  current: boolean; pausedIn?: string; sort: CrewWorkerSort
 }) {
   const { w, depth } = node
+  // `created_at` is epoch milliseconds; `fmtRelativeTime` reads a number as seconds.
+  const started = sort !== 'default' && w.created_at ? fmtRelativeTime(w.created_at / 1000) : ''
+  const time = started ? i18nT('commandCenter.worker_started_at', { time: started }) : w.last_activity && fmtRelativeTime(w.last_activity)
   const title = w.title || i18nT('commandCenter.worker_untitled')
   const indent = Math.min(depth, CREW_MAX_INDENT_DEPTH) * 16
   const done = crewWorkerGroup(w) === 'done'
@@ -598,7 +725,7 @@ function MemberRow({ node, open, gutter, onToggle, onOpen, current, pausedIn }: 
         {w.summary && <span className="block text-[12px] text-text/80 truncate mt-0.5">{w.summary}</span>}
         <span className="block text-[11px] text-muted truncate mt-0.5">
           <span data-testid="conductor-mode-member-location">{w.remote_crew || i18nT('sessionEnvironments.picker.thisMachine')}</span>
-          {w.last_activity && <> &middot; {fmtRelativeTime(w.last_activity)}</>}
+          {time && <> &middot; {time}</>}
         </span>
       </button>
       {pausedIn && <span className="pt-2 pl-1 shrink-0"><CrewMemberContinue root={pausedIn} worker={w.key} /></span>}
@@ -714,12 +841,14 @@ function PersonAskRow({ root, item, options, onAct, back }: { root: string; item
   )
 }
 
-export default function ConductorModeCrewPanel({ root, viewing, active, onAct }: {
+export default function ConductorModeCrewPanel({ root, viewing, active, onAct, onOpenSteering }: {
   root: string
   viewing: string | null
   active: boolean
   /** Put a reply into the main chat's composer (the side panel's composer insert). */
   onAct?: (text: string) => void
+  /** Open this chat's "Steering in this chat" list (the side panel's Context breakdown tab). */
+  onOpenSteering?: () => void
 }) {
   const dispatch = useAppDispatch()
   const store = useAppStore()
@@ -737,7 +866,8 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
   // The same pending-question record the chat's own card reads.
   const pendingQuestion = useAppSelector(st => pendingQuestionFor(st.chat.pendingQuestions, root))
   const questionCount = pendingQuestion?.questions?.length ? 1 : 0
-  const c = conductorModeCounts(workers, approvals.length, questionCount)
+  const closedOmitted = listed.data?.closed_omitted ?? 0
+  const c = conductorModeCounts(workers, approvals.length, questionCount, closedOmitted)
   const waitingNames = [...new Set(approvals.map(a => a.title))]
   // Same query key and read as the side panel's Summary tab, so one cache serves both.
   const summary = useQuery({ queryKey: ['session-summary', root], queryFn: () => api.sessionSummary(root), enabled: !!root, staleTime: 30_000, retry: false })
@@ -773,10 +903,16 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
   const shown = searching ? searchCrewWorkers(workers, query) : workers
   // ONE tree: a finished member keeps its place under its lead and is only
   // styled. A top-level tree that is finished all through folds into Finished.
-  const tree = useMemo(() => crewTree(shown, root), [shown, root])
+  // The sort switch shows with the search box; a saved Newest or Oldest does not
+  // reorder a list too short to show the switch that would undo it.
+  const [chosenSort, setSort] = useCrewWorkerSort()
+  const sort = showSearch ? chosenSort : 'default'
+  const tree = useMemo(() => crewTree(shown, root, sort), [shown, root, sort])
   const unfinishedTops = tree.filter(n => !n.allDone)
   const finishedTops = tree.filter(n => n.allDone)
   const finishedCount = finishedTops.reduce((s, n) => s + n.size, 0)
+  // The closed members the answer left out are finished, but a search never read them.
+  const finishedOmitted = searching ? 0 : closedOmitted
   // Only a top-level row can have a crew when any row has one.
   const gutter = tree.some(n => n.kids.length > 0)
   const [foldChoices, setFoldChoices] = useState(readCrewBoardExpanded)
@@ -796,10 +932,30 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
   const memberRow = (n: CrewTreeNode) => (
     <MemberRow key={n.w.key} node={n} open={isOpen(n)} gutter={gutter} current={n.w.key === viewing}
       onToggle={searching ? undefined : () => toggleRow(n, pathToViewing.has(n.w.key))} onOpen={n.w.remote_crew ? undefined : () => open(n.w)}
-      pausedIn={pause?.stopped.includes(n.w.key) ? root : undefined} />
+      pausedIn={pause?.stopped.includes(n.w.key) ? root : undefined} sort={sort} />
   )
-  const [view, setView] = useState<'status' | 'list'>('status')
+  // Kept per root for this browser tab: opening a worker remounts the Board.
+  const [view, setView] = useCrewPanelView(root)
+  // A request to show the Workers list (`requestCrewPanelList`): one left before
+  // this panel mounted, taken in the effect (a state initializer runs twice under
+  // StrictMode and would drop it), and one sent while the panel is on screen.
+  // Only the conductor's own Board takes it: a worker's Board shows the same crew
+  // and is on screen while the click switches to the conductor, so it leaves the
+  // request for the Board that mounts there.
+  useEffect(() => {
+    if (viewing !== root) return
+    const pendingView = takeCrewPanelView(root)
+    if (pendingView) setView(pendingView)
+    const onRequest = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== root) return
+      const next = takeCrewPanelView(root)
+      if (next) setView(next)
+    }
+    window.addEventListener(CREW_PANEL_VIEW_EVENT, onRequest)
+    return () => window.removeEventListener(CREW_PANEL_VIEW_EVENT, onRequest)
+  }, [root, viewing, setView])
   const [doneOpen, setDoneOpen] = useState(false)
+  const [droppedOpen, setDroppedOpen] = useState(false)
   // The work ledger through the Crew page's own read (GET /api/crew-board), same key and cadence.
   // A board shown in the last CREW_BOARD_GC_MS paints at once on entry, and every
   // entry still reads it again (`refetchOnMount: 'always'`), so the cached copy is
@@ -808,6 +964,44 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
   const board = useQuery({ queryKey: crewBoardQueryKey(root), queryFn: () => timedPoll(`crew-board:${root}`, () => api.crewBoard(root)) as Promise<WorkBoardResponse>, enabled: !!root && active, refetchInterval: boardInterval, gcTime: CREW_BOARD_GC_MS, refetchOnMount: 'always', retry: false })
   // ISO timestamps from the board: a byte compare orders them, no locale involved.
   const items = useMemo(() => [...(board.data?.items ?? [])].sort((a, b) => { const x = a.created_at || '', y = b.created_at || ''; return x < y ? -1 : x > y ? 1 : 0 }), [board.data])
+  // The not-done milestones the person hid from this list (kept per browser).
+  // Only their rows go: the count, the Recap and the Overview still read every
+  // item, so hiding a row never makes the run read better than it went.
+  const [removedByRoot, setRemovedByRoot] = useState(readRemovedMilestones)
+  const hidden = useMemo(() => {
+    const removed = new Set(removedByRoot[root] ?? [])
+    return new Set(items.filter(i => removed.has(i.item_id) && milestoneRemovable(i)).map(i => i.item_id))
+  }, [items, removedByRoot, root])
+  // Where focus goes once the pressed control is gone: the row's Hide leaves
+  // with its row, so focus moves to "Show again" (the undo, never another row's
+  // Hide); "Show again" leaves with its line, so focus moves to the heading.
+  const milestonesHeading = useRef<HTMLHeadingElement>(null)
+  const restoreButton = useRef<HTMLButtonElement>(null)
+  const focusAfter = useRef<'restore' | 'heading' | null>(null)
+  const setRemoved = useCallback((change: (ids: string[]) => string[], focus: 'restore' | 'heading') => {
+    // Pruned to the items still on the board, so the stored list stays bounded.
+    const onBoard = new Set(items.map(i => i.item_id))
+    const apply = (from: Record<string, string[]>) => {
+      const next = { ...from }
+      const ids = change(next[root] ?? []).filter(id => onBoard.has(id))
+      if (ids.length) next[root] = ids
+      else delete next[root]
+      return next
+    }
+    // From what is stored now, not this mount's copy, so another tab's hidden rows are kept.
+    const stored = apply(readRemovedMilestones())
+    const saved = safeSetItem(CONDUCTOR_MILESTONES_REMOVED_KEY, JSON.stringify(stored))
+    focusAfter.current = focus
+    // A write that did not land (no usable storage) left nothing to read back,
+    // so the change builds on what this panel already holds instead.
+    setRemovedByRoot(prev => saved ? stored : apply(prev))
+  }, [items, root])
+  useEffect(() => {
+    const target = focusAfter.current
+    focusAfter.current = null
+    if (target === 'restore') (restoreButton.current ?? milestonesHeading.current)?.focus()
+    else if (target === 'heading') milestonesHeading.current?.focus()
+  }, [removedByRoot])
   const goalText = (board.data?.conductor?.goal || '').replace(/\s+/g, ' ').trim()
   // A goal that says its own "Done when ..." wins over the acceptance kinds.
   const doneMatch = goalDoneWhen(goalText)
@@ -845,6 +1039,10 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
   // Plus the rows below that wait on the person (kept out of `needsYouRows`).
   const needCount = needYou + forYou.length
   const openMs = milestones.filter(m => m.state !== 'done')
+  // Dropped milestones (closed as abandoned) fold into one row below the open
+  // ones, as done ones do above, so a goal that changed course keeps live work on screen.
+  const droppedMs = openMs.filter(m => m.state === 'not_done' && m.item.state === 'abandoned')
+  const listMs = openMs.filter(m => !droppedMs.includes(m))
   const msDone = doneMs.length
   const lastReport = items.map(i => i.last_report_at).filter(Boolean).sort().pop() || null
   // Stuck: a milestone with nothing left to move it. Quiet: one idle with
@@ -869,6 +1067,23 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
     const w = workers.find(x => x.ledger_item === item.item_id)
     return w && !w.remote_crew ? () => open(w) : undefined
   }
+  // One folded row for a closed group: done milestones above the open ones,
+  // dropped ones below, so what is open stays on screen. No rows, no fold.
+  const shownListMs = listMs.filter(m => !hidden.has(m.item.item_id))
+  // The done fold's bottom rule already divides it from the dropped fold when no open row sits between them.
+  const dropTopRule = shownListMs.length > 0 || doneMs.length === 0
+  const milestoneFold = (kind: 'done' | 'dropped', rows: typeof milestones, isOpenFold: boolean, setOpenFold: (open: boolean) => void) => rows.length > 0 && (
+    <details className={`group border-border ${kind === 'done' ? 'mt-0.5 border-b' : dropTopRule ? 'border-t' : ''}`} data-testid={`conductor-mode-milestones-${kind}`} open={isOpenFold}
+      onToggle={e => setOpenFold((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary className="flex items-center gap-2.5 py-1.5 cursor-pointer list-none">
+        <span className="shrink-0">{STATE_ICON[kind === 'done' ? 'done' : 'not_done']}</span>
+        <span className={`flex-1 min-w-0 text-[13px] ${kind === 'done' ? 'text-text' : 'text-muted'}`}>{i18nT(kind === 'done' ? 'components.crewMode.conductor_mode_ms_done_fold' : 'components.crewMode.conductor_mode_ms_dropped_fold', { n: rows.length })}</span>
+        <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-muted transition-transform group-open:rotate-90" />
+      </summary>
+      <ol className="divide-y divide-border pl-2">{rows.map(m => <MilestoneRow key={m.item.item_id} {...m} now={now} onOpen={openItem(m.item)}
+        onRemove={kind === 'dropped' && milestoneRemovable(m.item) ? () => setRemoved(ids => [...ids, m.item.item_id], 'restore') : undefined} />)}</ol>
+    </details>
+  )
   const waitingMs = milestones.filter(m => m.state === 'needs_you')
   // An approval already named by its milestone is not repeated as a worker.
   // Unbound approvals and the main chat's own asks still belong in the Recap.
@@ -893,7 +1108,7 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
       {viewing && viewing !== root && <CrewPanelBack root={root} />}
       {/* A failed crew read, shown in both views; a gateway that does not serve
           the route is not a failure (the live rows stand in). */}
-      {listed.isError && !crewRouteNotServed(listed.error) && <div className="shrink-0 px-3 pt-3"><ErrorNotice variant="inline" message={i18nT(live.length ? 'commandCenter.workers_error_live' : 'commandCenter.workers_error')} askAgent /></div>}
+      {listed.isError && !crewRouteNotServed(listed.error) && <div className="shrink-0 px-3 pt-3"><ErrorNotice variant="inline" impact={live.length ? 'partial' : 'blocking'} message={i18nT(live.length ? 'commandCenter.workers_error_live' : 'commandCenter.workers_error')} askAgent /></div>}
       <div className="shrink-0 px-3 pt-3">
         <RadioChipGroup ariaLabel={i18nT('commandCenter.workers_view_label')} className="flex gap-1 rounded-lg border border-border bg-bg-hover/40 p-0.5" data-testid="conductor-mode-view-switch">
           {(['status', 'list'] as const).map(v => (
@@ -908,6 +1123,8 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
         <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-4" data-testid="conductor-mode-status">
           {/* (1) Overview: the ledger's goal in one line, and what "done" means. */}
           <section data-testid="conductor-mode-overview" className="space-y-0.5">
+            {/* The chat's worker guidance chip; nothing while its preview is off. */}
+            {(!viewing || viewing === root) && <WorkerGuidanceChip conductor={root} onOpenSteering={onOpenSteering} />}
             <h3 className="text-[11px] font-semibold uppercase tracking-[1px] text-muted">{i18nT('components.crewMode.conductor_mode_overview')}</h3>
             {runState && <RunLine state={runState} run={board.data?.run} />}
             <p className="text-[14px] font-semibold text-text [overflow-wrap:anywhere]" data-testid="conductor-mode-goal">{goalFull || i18nT('components.crewMode.conductor_mode_goal_none')}</p>
@@ -932,7 +1149,7 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
               : i18nT(stuck || quiet ? 'components.crewMode.conductor_mode_needs_you_none_stuck' : 'components.crewMode.conductor_mode_needs_you_none')}</p>}
             {pendingQuestion?.questions?.length ? (
               <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 px-2.5 py-2" data-testid="conductor-mode-main-question">
-                <span className="flex-1 min-w-0 text-[13px] text-text truncate" title={pendingQuestion.questions[0].question}>{pendingQuestion.questions[0].question}</span>
+                <TruncatedText full={pendingQuestion.questions[0].question} className="flex-1 min-w-0 text-[13px] text-text" />
                 <button type="button" onClick={answerInChat} data-testid="conductor-mode-answer-in-chat"
                   className="shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] font-medium conductor-mode-accent hover:bg-bg-hover">
                   {i18nT('components.crewMode.conductor_mode_answer_in_chat')}<ArrowDown size={12} aria-hidden="true" />
@@ -945,7 +1162,7 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
           {/* (3) Milestones: one row per ledger item, as outcomes. */}
           <section data-testid="conductor-mode-milestones">
             <div className="flex items-center gap-2">
-              <h3 className="text-[11px] font-semibold uppercase tracking-[1px] text-muted">{i18nT('components.crewMode.conductor_mode_milestones', { done: msDone, total: items.length })}</h3>
+              <h3 ref={milestonesHeading} tabIndex={-1} className="text-[11px] font-semibold uppercase tracking-[1px] text-muted focus:outline-none">{i18nT('components.crewMode.conductor_mode_milestones', { done: msDone, total: items.length })}</h3>
               {(stuck || quiet || (moving && lastReport)) && (
                 <span className={`ml-auto text-[11px] inline-flex items-center gap-1 ${stuck || quiet ? 'text-muted' : 'crew-tone-ok'}`} data-testid="conductor-mode-pulse">
                   <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-current" />
@@ -955,26 +1172,25 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
             </div>
             {/* A ledger the root never opened (404) is the empty state; any
                 other failure says so and offers the agent hand-off. */}
-            {board.isError && !isNotFoundError(board.error) && <div className="mt-1"><ErrorNotice variant="inline" message={errMessage(board.error) || i18nT('pages.crewBoard.error_title')} askAgent /></div>}
+            {board.isError && !isNotFoundError(board.error) && <div className="mt-1"><ErrorNotice variant="inline" message={isPermissionRefusal(board.error) ? errMessage(board.error) || i18nT('pages.crewBoard.error_title') : i18nT('components.crewMode.conductor_mode_milestones_error')} report={reportForError(board.error)} askAgent testId="conductor-mode-milestones-error" /></div>}
             {board.isError && !isNotFoundError(board.error) ? null : items.length === 0
               ? <p className="text-[12px] text-muted mt-1">{i18nT('components.crewMode.conductor_mode_milestones_none')}</p>
               : <>
                 {/* Finished milestones fold into one row, so what is open stays on screen. */}
-                {doneMs.length > 0 && (
-                  <details className="group mt-0.5 border-b border-border" data-testid="conductor-mode-milestones-done" open={doneOpen}
-                    onToggle={e => setDoneOpen((e.currentTarget as HTMLDetailsElement).open)}>
-                    <summary className="flex items-center gap-2.5 py-1.5 cursor-pointer list-none">
-                      <span className="shrink-0">{STATE_ICON.done}</span>
-                      <span className="flex-1 min-w-0 text-[13px] text-text">{i18nT('components.crewMode.conductor_mode_ms_done_fold', { n: doneMs.length })}</span>
-                      <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-muted transition-transform group-open:rotate-90" />
-                    </summary>
-                    <ol className="divide-y divide-border pl-2">{doneMs.map(m => <MilestoneRow key={m.item.item_id} {...m} now={now} onOpen={openItem(m.item)} />)}</ol>
-                  </details>
-                )}
+                {milestoneFold('done', doneMs, doneOpen, setDoneOpen)}
                 <ol className="divide-y divide-border">
-                  {openMs.map(m => <MilestoneRow key={m.item.item_id} {...m} now={now} onOpen={openItem(m.item)} />)}
+                  {/* A hidden milestone loses only its row here; the count and the Recap keep it. */}
+                  {shownListMs.map(m => <MilestoneRow key={m.item.item_id} {...m} now={now} onOpen={openItem(m.item)}
+                    onRemove={milestoneRemovable(m.item) ? () => setRemoved(ids => [...ids, m.item.item_id], 'restore') : undefined} />)}
                 </ol>
+                {milestoneFold('dropped', droppedMs.filter(m => !hidden.has(m.item.item_id)), droppedOpen, setDroppedOpen)}
               </>}
+            {hidden.size > 0 && (
+              <p role="status" className="mt-1 flex flex-wrap items-baseline gap-x-1.5 text-[11px] text-muted" data-testid="conductor-mode-milestones-removed">
+                <span>{i18nT('components.crewMode.conductor_mode_ms_hidden', { n: hidden.size })}</span>
+                <button type="button" ref={restoreButton} onClick={() => setRemoved(() => [], 'heading')} data-testid="conductor-mode-milestones-restore" className="conductor-mode-accent hover:underline">{i18nT('components.crewMode.conductor_mode_ms_restore')}</button>
+              </p>
+            )}
           </section>
           {/* (4) Recap: live facts, else descriptive session context. */}
           <section data-testid="conductor-mode-recap-section" className="space-y-0.5">
@@ -985,9 +1201,9 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
         </div>
       ) : (
         <div className="relative flex-1 min-h-0 flex flex-col">
-        {showSearch && <CrewWorkerSearch query={query} onChange={setQuery} />}
+        {showSearch && <CrewWorkerSearch query={query} onChange={setQuery} trailing={<CrewWorkerSortSwitch sort={sort} onChange={setSort} />} />}
         {/* A paused crew can always be resumed, its root's tab closed or not; only Pause all needs a live root. */}
-        {crewModeOn && (pause || !listed.data?.root_closed) && <CrewPauseRow root={root} paused={pause} running={localWorkers.filter(w => crewWorkerGroup(w) === 'working').length} leadRunning={!!slots.find(s => s.key === root)?.running} needsYou={localWorkers.filter(w => crewWorkerGroup(w) === 'approval').length} />}
+        {crewModeOn && (pause || !listed.data?.root_closed) && <CrewPauseRow root={root} paused={pause} running={localWorkers.filter(w => crewWorkerGroup(w) === 'working').length} leadRunning={leadTurnRunning(slots, root)} needsYou={localWorkers.filter(w => crewWorkerGroup(w) === 'approval').length} />}
         <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-1.5" data-testid="conductor-mode-list">
           {reopenFailed && <ErrorNotice variant="inline" message={i18nT('commandCenter.worker_reopen_failed')} askAgent />}
           {searching && shown.length === 0 && <p role="status" className="text-sm text-muted" data-testid="crew-search-empty">{i18nT('commandCenter.workers_search_empty', { query: query.trim() })}</p>}
@@ -995,16 +1211,17 @@ export default function ConductorModeCrewPanel({ root, viewing, active, onAct }:
           <ul className="space-y-1.5">
             {unfinished.map(memberRow)}
           </ul>
-          {finishedTops.length > 0 && (
+          {(finishedTops.length > 0 || finishedOmitted > 0) && (
             <details className="group" data-testid="conductor-mode-finished" open={searching || finishedOpen}
               onToggle={e => { if (!searching) setFinishedOpen((e.currentTarget as HTMLDetailsElement).open) }}>
               <summary className="flex items-center gap-1 cursor-pointer list-none text-[12px] text-muted hover:text-text py-1">
                 <ChevronRight size={14} className="transition-transform group-open:rotate-90" aria-hidden="true" />
-                {i18nT('components.crewMode.conductor_mode_finished', { n: finishedCount })}
+                {i18nT('components.crewMode.conductor_mode_finished', { n: finishedCount + finishedOmitted })}
               </summary>
               <ul className="space-y-1.5 mt-1">
                 {finished.map(memberRow)}
               </ul>
+              <CrewShowOlder root={root} omitted={closedOmitted} />
             </details>
           )}
         </div>

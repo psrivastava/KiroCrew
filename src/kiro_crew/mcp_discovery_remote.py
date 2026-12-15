@@ -40,6 +40,11 @@ from kiro_crew.mcp_grant_kas import kas_grant_observed
 
 logger = logging.getLogger("kiro_crew.mcp_discovery")
 
+#: A probe's error for ``headers`` that are not a map of header names to values.
+_HEADERS_NOT_A_MAP_ERROR = (
+    'headers must be an object of header names to values, like {"Authorization": "Bearer ..."}'
+)
+
 
 async def _read_jsonrpc_response(resp: aiohttp.ClientResponse) -> dict:
     """Parse a JSON-RPC response from either JSON or SSE content-type.
@@ -201,18 +206,27 @@ async def advertises_protected_resource(mcp_url: str) -> bool:
     probe sees. The fetch and the checks are the Connections discovery's own
     (``mcp_oauth_discovery._fetch_json``: vetted public HTTPS on 443, pinned, no
     redirects, size-bounded; ``l0_probe._read_resource_metadata``: the document
-    covers this url's origin and names an HTTPS authorization server). Nothing in
-    the document is followed. Any failure reads as "no".
+    covers this url's origin and names an HTTPS authorization server). The
+    document's ``resource`` must also be this endpoint itself
+    (``tool_aliases.normalized_endpoint``): a root document for a sibling path on
+    the same origin says nothing about this one.
+    Nothing in the document is followed. Any failure reads as "no".
     """
     from kiro_crew.connections.l0_probe import _read_resource_metadata, _resource_metadata_urls
+    from kiro_crew.connections.tool_aliases import normalized_endpoint
     from kiro_crew.mcp_oauth_discovery import _FETCH_ERRORS, _fetch_json
 
+    want = normalized_endpoint(mcp_url)
     for url in _resource_metadata_urls(mcp_url):
         try:
-            _read_resource_metadata(await _fetch_json(url), mcp_url)
+            document = await _fetch_json(url)
+            _read_resource_metadata(document, mcp_url)
         except _FETCH_ERRORS:
             continue
-        return True
+        resource = document.get("resource")
+        values = resource if isinstance(resource, list) else [resource]
+        if want is not None and any(normalized_endpoint(v) == want for v in values):
+            return True
     return False
 
 
@@ -333,11 +347,22 @@ async def _record_grant_presence(server: McpServerInfo) -> None:
     """Set ``auth_grant_present``: Crew's vault when Crew holds the sign-in, else the runtimes'."""
     from kiro_crew.connections import crew_oauth
 
-    if await asyncio.to_thread(crew_oauth.owns, server.name):
+    # The owner key first: an owner server named for a yielding card's slug also
+    # passes ``owns``, but its grant is not under the slug.
+    key = await asyncio.to_thread(
+        crew_oauth.routed_custom_key,
+        server.name,
+        server.url,
+        server.headers,
+        server.declared_type,
+    )
+    if not key and await asyncio.to_thread(crew_oauth.owns, server.name):
+        key = server.name
+    if key:
         # Crew serves this server to KAS chats through its proxy, so kiro-cli's
         # cache and the KAS vault are not where its grant lives.
         server.auth_crew_held = True
-        server.auth_grant_present = await asyncio.to_thread(crew_oauth.holds_grant, server.name)
+        server.auth_grant_present = await asyncio.to_thread(crew_oauth.holds_grant, key)
         return
     server.auth_grant_present = await _runtime_grant_present(
         server.url, server.name, has_headers=bool(server.headers)
@@ -349,6 +374,9 @@ async def _probe_remote(
 ) -> McpServerInfo:
     """Probe a remote Streamable HTTP MCP server via POST."""
     server.status = "probing"
+    # Cleared for the reason the stdio probe clears it: the row arrives with the
+    # cached error, and only a failing path below may write one.
+    server.error = ""
     server.probed_at = time.time()
     server.probe_mode = "handshake"
     # Each probe is the sole authority for its own authorization evidence, so it
@@ -359,6 +387,20 @@ async def _probe_remote(
     server.auth_challenge = False
     server.auth_grant_present = None
     server.auth_crew_held = False
+    # ``headers`` maps header names to values. A hand-edited entry can hold a
+    # string such as ``"Authorization: Bearer ..."`` or a list there instead,
+    # and the request below reads it by name, so without this the error would be
+    # Python's own attribute message, which names nothing the person wrote. Not
+    # contacted: the server would be asked without the credential the entry
+    # meant to send. An EMPTY one (``""``, ``[]``, ``null``) declares no headers
+    # and probes like an entry without any, the rule a stdio ``env`` follows.
+    if server.headers and not isinstance(server.headers, Mapping):
+        server.sent_headers, server.resolved_header_values = None, []
+        server.status = "error"
+        server.error = _HEADERS_NOT_A_MAP_ERROR
+        logger.warning("MCP probe failed [%s]: headers is not an object", server.name)
+        _cache_probe(server)
+        return server
     refusal = remote_header_secret_ref_error(server.headers)
     if refusal:
         # Not contacted: the header would reach the server as the literal
@@ -415,7 +457,7 @@ async def _probe_remote(
         # the row because redaction must key on the values that actually left
         # the process (see McpServerInfo.redaction_headers).
         server.sent_headers, server.resolved_header_values = _expand_header_placeholders(
-            server.headers
+            server.headers or {}
         )
         hdrs = {
             **server.sent_headers,
@@ -482,6 +524,8 @@ async def _probe_remote(
                     return await _probe_remote(server, protocol_version=fallback)
                 if data.get("error"):
                     server.status = "error"
+                    # Answered, not unreachable: see the stdio probe's rule.
+                    server.probe_mode = "refused"
                     err = data["error"]
                     server.error = (
                         err.get("message", "unknown error") if isinstance(err, dict) else str(err)
@@ -526,6 +570,7 @@ async def _probe_remote(
                 if data.get("error"):
                     err = data["error"]
                     server.status = "error"
+                    server.probe_mode = "refused"
                     server.error = "tools/list: " + (
                         err.get("message", "unknown error") if isinstance(err, dict) else str(err)
                     )

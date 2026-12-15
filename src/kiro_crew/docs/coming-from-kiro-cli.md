@@ -67,8 +67,11 @@ reply rules. A custom agent in `~/.kiro/agents/` can set
 dashboard-tool reminders; some reply-format guidance still comes. On kiro-cli,
 KAS, Codex and Claude Code it is sent with the first message of a conversation,
 and again after anything that empties or restarts it (a compaction, `/clear`, a
-stopped turn, a restart) or when that guidance changes. On every other harness,
-and in a chat with a crew member, it is sent with each message.
+stopped turn, a restart) or when that guidance changes, in a chat with a crew
+member too. On every other harness it is sent with each message.
+To keep memory and learned corrections from your other chats out of every chat
+on one agent, set `"includeCrossSessionContext": false` in its spec
+([Agent Spec Field Reference](agent-spec-fields.md#session-context)).
 To leave memory out of one chat, pick
 **Temporary** in the memory mode button above the message box before the first
 message ([Memory modes](memory-and-learning.md#memory-modes)).
@@ -95,7 +98,9 @@ Crew chat.
 - **Choose how much it may do unasked.** kiro-cli asks before running tools
   unless you trust them. In Crew, the approval-mode picker in the message box
   sets this: Normal, Reads and Trust apply to that chat, while YOLO
-  auto-approves every session on this Kiro Crew.
+  auto-approves every session on this Kiro Crew. In a dashboard chat you
+  drive, YOLO also passes your unlocked deny rules; floors, credential and
+  self-protection rules, and rules your organization pins still refuse.
 - **Pick the agent and model first.** The agent chip and the model button set
   both per chat, so a chat stays on what you chose.
 - **One task per chat.** A chat keeps its history, so a fresh task gets a fresh

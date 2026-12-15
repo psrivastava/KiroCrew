@@ -279,8 +279,8 @@ def await_codex_mcp_startup(harness) -> None:
 
     ``wait_for_mounts`` can only see the probe servers, which write a start line;
     Crew's own servers do not, so codex's own startup signal is the one that covers
-    them. Product code does not send this meta, so it is added here, on this
-    driver's *harness* object, through ``session_request``: the seam every
+    them. Product code sends this meta with a shorter cap, so it is raised here, on
+    this driver's *harness* object, through ``session_request``: the seam every
     ``session/new`` passes through just before it goes out."""
     from kiro_crew.acp.types import METHOD_SESSION_NEW
 
@@ -400,6 +400,14 @@ def main() -> None:
     write_spec()
     seed_decoys()
     seed_providers(stub_model.start())
+    # opencode / MiMo Code hold a cloned folder's own project config until the owner
+    # turns the folder on; the probe measures a folder the owner WANTS its project
+    # config from, so turn WORK on for those backends (records the decoy's bytes).
+    # Other backends ignore this record. See kiro_crew.agent_sdk.project_config_gate.
+    if BACKEND in ("opencode", "mimocode"):
+        from kiro_crew import project_hooks_consent
+
+        project_hooks_consent.set_choice(WORK, True)
     from kiro_crew.agent_sdk.backends_sessions import ACP_BACKENDS_ACP_RUNTIME
 
     out: dict = {"backend": BACKEND, "sandbox_stand_in": stand_in_for_the_sandbox()}

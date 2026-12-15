@@ -22,8 +22,7 @@ import type { CoordinatorApprovalTarget, SubagentActivity } from '../../types'
 import { i18nT } from '../../i18n/t'
 import { fmtTime } from '../../i18n/format'
 import { crewRootOf } from '../../lib/crewMode'
-import { useSharedCrewViewer, useTeamAttribution } from '../../hooks/sharedCrew/useSharedCrew'
-import { isUnknownPrincipal } from '../../api/sharedCrewUi'
+import { useTeamAttribution, useViewerIds } from '../../hooks/sharedCrew/useSharedCrew'
 import { useResolvedElsewhere } from './useResolvedElsewhere'
 import { useRaisedBy } from '../../pages/chat/shared-crew/useRaisedBy'
 import { REJECT_APPROVAL_EVENT } from '../../pages/chat/composerFocus'
@@ -100,8 +99,7 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
   // A lost race names who answered only in a Crew with other people in it;
   // alone, it still says the request was already settled.
   const teamAttribution = useTeamAttribution()
-  const viewer = useSharedCrewViewer(teamAttribution).data
-  const viewerId = viewer && !isUnknownPrincipal(viewer) ? viewer.id : ''
+  const viewerIds = useViewerIds(teamAttribution)
   // Not over a Crew Mode conductor's worker approval card: it sits above the
   // composer, and the callout would cover its Approve / Reject.
   const crewCardShown = useAppSelector(s => !!slotId && s.dashboard.slots.some(r => crewRootOf(r) === slotId && r.pending_approval))
@@ -136,7 +134,7 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
   const approvalId = approvalMeta?.approval_id as string | undefined
   const askId = useAppSelector(s => (slotId ? pendingQuestionFor(s.chat.pendingQuestions, slotId)?.ask_id : undefined))
   const resolvedLine = useRef('')
-  const markSettled = useResolvedElsewhere(slotId, teamAttribution, viewerId, [approvalId, askId].filter((id): id is string => !!id), (line, decision) => {
+  const markSettled = useResolvedElsewhere(slotId, teamAttribution, viewerIds,[approvalId, askId].filter((id): id is string => !!id), (line, decision) => {
     resolvedLine.current = line
     setApprovalNoticeKind(settledNoticeKind(decision))
     setApprovalNotice(line)
@@ -172,6 +170,12 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
   // never be promoted into grant authority by a frontend fallback.
   const approvalTrustCommandGrantable = approvalMeta?.trust_command_grantable === '1'
   const approvalTrustBaseGrantable = approvalMeta?.trust_base_grantable === '1'
+  /** Set when the command-scoped grant is a browser SITE grant: `full_command`
+   *  is then a host, and this says whether the grant covers reading its pages
+   *  (`read`) or acting on them too (`act`). Server word only. */
+  const browserTrustClass = approvalMeta?.browser_trust_class
+  const approvalBrowserTrustClass: '' | 'read' | 'act' = browserTrustClass === 'read' || browserTrustClass === 'act'
+    ? browserTrustClass : ''
   /** Server proof that the SESSION-wide grant ("trust all tools") can be
    *  recorded for this card. Read separately from the command-scoped bit above
    *  because the session grant names no command: it auto-approves whatever this
@@ -200,6 +204,20 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
   /** The refused command itself, redacted as the label is, shown on the card so
    *  the person reads what an allow would run. */
   const approvalDenyCommand = typeof approvalMeta?.deny_override_command === 'string' ? approvalMeta.deny_override_command : ''
+  /** Set on a soft-confirm card (`security.soft_confirm`): the catalog row this
+   *  cloud command that cannot be undone was held under, and its one-line reason.
+   *  `approvalSoftConfirmAlways` is the server's word that this chat is the
+   *  owner's own, so the card may offer Always allow. */
+  const approvalSoftConfirm = typeof approvalMeta?.soft_confirm === 'string' ? approvalMeta.soft_confirm : ''
+  const approvalSoftConfirmWhy = typeof approvalMeta?.soft_confirm_why === 'string' ? approvalMeta.soft_confirm_why : ''
+  const approvalSoftConfirmAlways = !!approvalSoftConfirm && approvalMeta?.soft_confirm_always === '1'
+  /** How Always allow's narrower tiers read on the owner's card: this exact
+   *  command, and its root with any arguments (`aws s3 rb`). Empty when the
+   *  server withheld them (a redacted command), so only the whole-rule tier shows. */
+  const approvalSoftConfirmExact = approvalSoftConfirmAlways && typeof approvalMeta?.soft_confirm_exact === 'string' ? approvalMeta.soft_confirm_exact : ''
+  const approvalSoftConfirmRoot = approvalSoftConfirmAlways && typeof approvalMeta?.soft_confirm_root === 'string' ? approvalMeta.soft_confirm_root : ''
+  /** Every command the whole-rule tier covers, as Settings lists them. */
+  const approvalSoftConfirmRule = approvalSoftConfirmAlways && typeof approvalMeta?.soft_confirm_rule === 'string' ? approvalMeta.soft_confirm_rule : ''
   /** Sources that run with no human attached to THIS conversation. Session
    *  trust means "auto-approve tools for this chat session", which is
    *  incoherent for an unattended job: the job is not this session, so the
@@ -242,6 +260,11 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
     return entry ? { purpose: entry.purpose || '', ts: entry.ts || 0 } : null
   }, shallowEqual)
   const approvalPurpose = approvalToolEntry?.purpose || ''
+  // Display only (`engine_subagent_cards.approval_card_fields`): the task a KAS engine
+  // sub-agent dispatch was given, and the sub-agent whose call this is. Neither is
+  // read by a decide.
+  const approvalSubagentTask = typeof approvalMeta?.subagent_task === 'string' ? approvalMeta.subagent_task.slice(0, 600) : ''
+  const approvalAskedBySubagent = typeof approvalMeta?.asked_by_subagent === 'string' ? approvalMeta.asked_by_subagent.slice(0, 80) : ''
   const approvalTs = approvalToolEntry?.ts || 0
 
   // The same label rule as the tool pill (ToolCallLine): simplified mode shows
@@ -279,7 +302,10 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
     return () => clearTimeout(t)
   }, [approvalToolCallId])
 
-  const showGhost = !!pendingApproval && !pillVisible && ghostSettled
+  // A first-use AWS card's text is the server's own (the account and role the
+  // request resolved to), which no tool row shows: it is never folded away, so
+  // the choices are not offered without it.
+  const showGhost = !!pendingApproval && (approvalMeta?.aws_first_use === '1' || (!pillVisible && ghostSettled))
 
   // Auto-dismiss the failure notice. Bounded lifetime keeps a transient
   // backend hiccup from leaving a permanent banner over the composer.
@@ -361,7 +387,7 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
         settle(decisionVerdict(settled))
         setApprovalNoticeKind(settledNoticeKind(settled))
         markSettled(settled)
-        resolvedLine.current = teamAttribution ? resolvedByLine(settled, viewerId) : settledElsewhereLine(settled)
+        resolvedLine.current = teamAttribution ? resolvedByLine(settled, viewerIds) : settledElsewhereLine(settled)
         setApprovalNotice(resolvedLine.current)
         return
       }
@@ -395,9 +421,16 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
       fail(noPendingApprovalError())
       return
     }
-    // A security-rule override is slot-scoped and owner-only on the server,
-    // bound to the card row it was clicked on (`request_mid`): there is no
-    // one-shot fallback for it, so with no slot or no native row it is not sent.
+    // A sub-agent's override card is a coordinator request: its decide route
+    // takes the override, from the owner alone, bound to the record's instance.
+    if (isDenyOverride && approvalTarget.origin === 'coordinator') {
+      if (decision === 'deny_override_once') api.decideApproval(approvalTarget, 'deny_override_once', responseId).then(finish).catch(fail)
+      else api.decideApproval(approvalTarget, 'deny_override_session', responseId).then(finish).catch(fail)
+      return
+    }
+    // A chat's own override is slot-scoped and owner-only on the server, bound
+    // to the card row it was clicked on (`request_mid`): there is no one-shot
+    // fallback for it, so with no slot it is not sent.
     if (isDenyOverride && (!activeSlot || approvalTarget.origin !== 'native')) {
       setApprovalSubmitting(false)
       return
@@ -431,7 +464,7 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
     } else {
       api.decideApproval(approvalTarget, toApiDecision(decision), responseId).then(finish).catch(fail)
     }
-  }, [approvalId, approvalTarget, approvalMeta, pendingApproval, pendingApprovalIndex, activeSlot, approvalIsUnattended, approvalSource, approvalMode, approvalFullCommand, approvalBaseCommand, dispatch, teamAttribution, viewerId, markSettled, qc])
+  }, [approvalId, approvalTarget, approvalMeta, pendingApproval, pendingApprovalIndex, activeSlot, approvalIsUnattended, approvalSource, approvalMode, approvalFullCommand, approvalBaseCommand, dispatch, teamAttribution, viewerIds, markSettled, qc])
 
   // The reject-approval chord reaches this pane's bar as an event on its action
   // row (`rejectPendingApproval`). State, not a ref: the row mounts with the
@@ -450,9 +483,10 @@ export function useToolApproval({ slotId, slotApprovalChrome, approvalMode, disp
     approvalNotice, setApprovalNotice, approvalNoticeKind, showApprovalError, showApprovalStatus,
     approvalToolInput, approvalIsReadOnly, approvalFullCommand, approvalBaseCommand, approvalIsShell, approvalTakesReason, approvalMid,
     approvalTrustCommandGrantable, approvalTrustBaseGrantable, approvalTrustAllGrantable, approvalIsUnattended, approvalTrustGrantable,
-    approvalAlwaysAllowRef, approvalAlwaysAllowRefusal,
+    approvalBrowserTrustClass, approvalAlwaysAllowRef, approvalAlwaysAllowRefusal,
     approvalDenyRule, approvalDenyDetail, approvalDenyFamily, approvalDenyCommand,
-    approvalLabelRaw, approvalToolCallId, approvalPurpose, approvalTs, approvalLabel, approvalRaisedBy, showGhost, showInChat, handleApprovalAction,
+    approvalSoftConfirm, approvalSoftConfirmWhy, approvalSoftConfirmAlways, approvalSoftConfirmExact, approvalSoftConfirmRoot, approvalSoftConfirmRule,
+    approvalLabelRaw, approvalToolCallId, approvalPurpose, approvalTs, approvalLabel, approvalRaisedBy, approvalSubagentTask, approvalAskedBySubagent, showGhost, showInChat, handleApprovalAction,
     approvalActionsRef,
   }
 }

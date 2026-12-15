@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from kiro_crew import hooks, platform_compat
-from kiro_crew.apps.builtins.dev_fleet import fleet_state, live, repository, runtime
+from kiro_crew.apps.builtins.dev_fleet import (
+    fleet_state,
+    live,
+    pod_trust,
+    repository,
+    runtime,
+    service_manager,
+)
 from kiro_crew.executors import subprocess_executor
 from kiro_crew.loop_lock import LoopBoundLock
 from kiro_crew.pod.config import SYSTEMCTL_STOP_WAIT_SECS
@@ -113,7 +120,9 @@ async def _pod_checkout_guard(name: str) -> str | None:
         # cannot attribute; acting on it would stop/expose another repo's
         # gateway. Fail closed on active or unverifiable.
         try:
-            active = await loop.run_in_executor(subprocess_executor(), runtime.rt.active_names, cfg)
+            active = await loop.run_in_executor(
+                subprocess_executor(), service_manager.active_names, cfg
+            )
         except Exception as exc:  # noqa: BLE001
             return f"cannot verify active pods: {runtime._redact(str(exc))}"
         if name in active:
@@ -329,6 +338,23 @@ _POD_START_REFUSAL = (
 )
 
 
+def _wrong_process(route: str) -> dict:
+    """The refusal a pod start or stop answers in the sandboxed backend.
+
+    A pod is a user service, and Kiro Crew's sandbox does not let a sandboxed process
+    reach the user service manager, so these run in the gateway (``gateway_routes``'
+    page routes, ``agent_pod_api``).
+    """
+    return {
+        "ok": False,
+        "code": "wrong_process",
+        "error": (
+            f"pods are started and stopped in the gateway process (POST "
+            f"/api/apps/dev-fleet/{route}), not in the Dev Fleet backend"
+        ),
+    }
+
+
 async def _pod_up(
     name: str, memory: str = "", cpu: str = "", env: dict[str, str] | None = None
 ) -> dict:
@@ -372,6 +398,8 @@ def _limit_argv(memory: str, cpu: str) -> list[str]:
 
 async def _pod_start(name: str, verb: str, extra: list[str]) -> dict:
     """Run ``pod up`` or ``pod restart`` under the worktree's lock and reservation."""
+    if live.running_in_backend():
+        return _wrong_process(f"pod-{verb}")
     target, ferr = await repository._find_worktree(name)
     if target is None:
         return {"ok": False, "error": ferr or f"unknown worktree: {name!r}"}
@@ -386,7 +414,7 @@ async def _pod_start(name: str, verb: str, extra: list[str]) -> dict:
 
 
 async def _pod_up_locked(name: str, verb: str = "up", extra: list[str] | None = None) -> dict:
-    guard = await _pod_checkout_guard(name)
+    guard = await _pod_checkout_guard(name) or await pod_trust.start_refusal(name)
     if guard:
         return {"ok": False, "error": guard}
     # Resolve the node toolchain off the loop before building the pod env:
@@ -398,9 +426,8 @@ async def _pod_up_locked(name: str, verb: str = "up", extra: list[str] | None = 
     # certify as the local owner. Let the gateway mint only when it has config;
     # otherwise the CLI owns the whole operation (including Windows pods).
     # The Dev Fleet BACKEND is itself sandboxed, so a mint from there is refused
-    # the same way: when the dashboard's Up/Restart buttons run this in the
-    # backend, boot with --no-token and leave the token to the gateway's
-    # owner-only POST /api/apps/dev-fleet/pod-token (the Open button).
+    # the same way. Starts run in the gateway (``_pod_start`` refuses in the
+    # backend); the check stays so a backend caller can never mint.
     mint_here = not live.running_in_backend()
     expected_checkout = ""
     if cfg is not None:
@@ -408,11 +435,23 @@ async def _pod_up_locked(name: str, verb: str = "up", extra: list[str] | None = 
         if target is None:
             return {"ok": False, "error": ferr or f"unknown worktree: {name!r}"}
         expected_checkout = target["path"]
+        # Pin the checkout the trust gate just checked, so the CLI boots that one:
+        # with no pin it would resolve the name through `git worktree list`, where
+        # another worktree's branch can claim the same name.
+        pin_error = await pod_trust.pin_checked_checkout(cfg, name, expected_checkout)
+        if pin_error:
+            return {"ok": False, "error": runtime._redact(pin_error)}
         # `pod restart` never mints, so it takes no --no-token.
         if verb == "up":
             cmd.append("--no-token")
+    # The pod is a user unit, so this call keeps the user service manager; a call that
+    # also provisions runs the worktree's own pip and npm steps and does not.
     rc, stdout, stderr = await runtime._run_cmd(
-        cmd, cwd=repository._repo(), env=_pod_env(), timeout=180
+        cmd,
+        cwd=repository._repo(),
+        env=_pod_env(),
+        timeout=180,
+        keep_session_services="--provision" not in cmd,
     )
     if rc != 0:
         return {"ok": False, "error": runtime._redact(stderr or stdout)}
@@ -423,7 +462,9 @@ async def _pod_up_locked(name: str, verb: str = "up", extra: list[str] | None = 
     if runtime._POD_AVAILABLE and cfg:
         try:
             loop = asyncio.get_running_loop()
-            active = await loop.run_in_executor(subprocess_executor(), runtime.rt.active_names, cfg)
+            active = await loop.run_in_executor(
+                subprocess_executor(), service_manager.active_names, cfg
+            )
             if name not in active:
                 return {"ok": False, "error": "pod not active after start"}
         except Exception as exc:  # noqa: BLE001
@@ -453,6 +494,8 @@ async def _pod_up_locked(name: str, verb: str = "up", extra: list[str] | None = 
 
 
 async def _pod_down(name: str) -> dict:
+    if live.running_in_backend():
+        return _wrong_process("pod-down")
     target, ferr = await repository._find_worktree(name)
     if target is not None:
         guard = await _pod_checkout_guard(name)
@@ -461,7 +504,11 @@ async def _pod_down(name: str) -> dict:
         await runtime._warm_build_path()
         cmd = runtime._find_cli() + ["pod", "down", name]
         rc, stdout, stderr = await runtime._run_cmd(
-            cmd, cwd=repository._repo(), env=_pod_env(), timeout=_POD_DOWN_TIMEOUT_SECS
+            cmd,
+            cwd=repository._repo(),
+            env=_pod_env(),
+            timeout=_POD_DOWN_TIMEOUT_SECS,
+            keep_session_services=True,
         )
         if rc != 0:
             return {"ok": False, "error": runtime._redact(stderr or stdout)}
@@ -475,7 +522,7 @@ async def _pod_down(name: str) -> dict:
             try:
                 loop = asyncio.get_running_loop()
                 active = await loop.run_in_executor(
-                    subprocess_executor(), runtime.rt.active_names, cfg
+                    subprocess_executor(), service_manager.active_names, cfg
                 )
                 if name in active:
                     return {"ok": False, "error": "pod still active after shutdown"}
@@ -496,7 +543,7 @@ async def _pod_down(name: str) -> dict:
         outcome, detail = await asyncio.get_running_loop().run_in_executor(
             subprocess_executor(),
             functools.partial(
-                _reclaim_pod_locked,
+                service_manager.reclaim,
                 cfg,
                 name,
                 recorded,
@@ -522,7 +569,14 @@ async def _pod_restart(name: str, memory: str = "", cpu: str = "") -> dict:
     state its stop keeps), so there the button keeps its down-then-up behaviour
     and the home is reclaimed.
     """
+    if live.running_in_backend():
+        return _wrong_process("pod-restart")
     if platform_compat.IS_WINDOWS:
+        # Check before the down: a refused up would otherwise leave the pod's home
+        # reclaimed and nothing started in its place.
+        refusal = await pod_trust.start_refusal(name)
+        if refusal:
+            return {"ok": False, "error": refusal}
         r = await _pod_down(name)
         if not r.get("ok"):
             return {"ok": False, "error": f"pod shutdown failed: {r.get('error')}"}
@@ -559,6 +613,72 @@ async def _pod_token(name: str) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+async def _pod_api(
+    name: str, method: str, path: str, data: str = "", *, allow_write: bool = False
+) -> dict:
+    """One authenticated request to the pod, as ``kirocrew pod api`` makes it.
+
+    The token is minted here, in the gateway, and spent on that one request over
+    the pod's private socket (``rt.pod_api``); the answer is the status and the
+    body with every form of the token scrubbed out, so the caller never holds it.
+    A method other than GET/HEAD is refused unless *allow_write* is set, the CLI's
+    own rule. Like :func:`_pod_token`, only the gateway can mint.
+    """
+    if live.running_in_backend():
+        return {
+            "ok": False,
+            "code": "wrong_process",
+            "error": "pod api must run in the gateway process, not in the Dev Fleet backend",
+        }
+    guard = await _pod_checkout_guard(name)
+    if guard:
+        return {"ok": False, "error": guard}
+    cfg = runtime._load_cfg()
+    if cfg is None:
+        return {"ok": False, "error": "PodConfig unavailable"}
+    target, ferr = await repository._find_worktree(name)
+    if target is None:
+        return {"ok": False, "error": ferr or f"unknown worktree: {name!r}"}
+    return await asyncio.get_running_loop().run_in_executor(
+        subprocess_executor(),
+        functools.partial(
+            _pod_api_locked, cfg, name, target["path"], method, path, data, allow_write
+        ),
+    )
+
+
+def _pod_api_locked(
+    cfg: Any,
+    name: str,
+    expected_checkout: str,
+    method: str,
+    path: str,
+    data: str,
+    allow_write: bool,
+) -> dict:
+    """Revalidate the pod's checkout pin and send the request under one name lock.
+
+    The guard above ran before this, so a pod taken down and brought up again from
+    another checkout under the same name in between would otherwise answer. Held
+    across the mint and the send, as :func:`_mint_pod_token_locked` holds it.
+    """
+    try:
+        with runtime.rt.pod_name_mutex(cfg, name):
+            env_exists, pinned = _read_pin_strict(cfg, name)
+            if not env_exists or not pinned:
+                return {"ok": False, "error": f"pod {name!r} has no verifiable checkout pin"}
+            if Path(pinned).resolve() != Path(expected_checkout).resolve():
+                return {"ok": False, "error": f"pod {name!r} is pinned to a different checkout"}
+            status, body = runtime.rt.pod_api(
+                cfg, name, method, path, data=data, allow_write=allow_write
+            )
+    except runtime.rt.PodError as exc:
+        return {"ok": False, "error": runtime._redact(str(exc))}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"pod api failed ({type(exc).__name__})"}
+    return {"ok": True, "status": status, "body": body}
+
+
 async def _pod_logs(name: str, n: int = 120) -> dict:
     guard = await _pod_checkout_guard(name)
     if guard:
@@ -567,7 +687,9 @@ async def _pod_logs(name: str, n: int = 120) -> dict:
     if cfg is None:
         return {"ok": False, "error": "PodConfig unavailable"}
     loop = asyncio.get_running_loop()
-    raw = await loop.run_in_executor(subprocess_executor(), runtime.rt.recent_journal, cfg, name, n)
+    raw = await loop.run_in_executor(
+        subprocess_executor(), service_manager.recent_journal, cfg, name, n
+    )
     return {"ok": True, "logs": runtime._redact(raw)}
 
 
@@ -589,6 +711,7 @@ async def _pod_status(name: str) -> dict:
         cwd=repository._repo(),
         env=_pod_env(),
         timeout=30,
+        keep_session_services=True,
     )
     if rc != 0:
         return {"ok": False, "error": runtime._redact(stderr or stdout)}
@@ -620,6 +743,7 @@ async def _pod_ls() -> dict:
         cwd=repository._repo(),
         env=_pod_env(),
         timeout=30,
+        keep_session_services=True,
     )
     if rc != 0:
         return {"ok": False, "error": runtime._redact(stderr or stdout)}
@@ -670,6 +794,33 @@ async def _pod_provision(name: str) -> dict:
         )
         fleet_state._PROVISION_INFLIGHT[name] = rid
     return {"ok": True, "run_id": rid}
+
+
+#: Output lines a provision status answer carries, newest last.
+_PROVISION_TAIL_LINES = 40
+
+
+async def _pod_provision_status(name: str, run_id: str) -> dict | None:
+    """The state of provision run *run_id* for *name*, or None when it is not that run.
+
+    Only the run this process recorded for that worktree answers, so a run id from
+    another worktree or another process reads as unknown. Lines are redacted.
+    """
+    async with fleet_state._PROVISION_LOCK:
+        if fleet_state._PROVISION_INFLIGHT.get(name) != run_id:
+            return None
+    async with runtime._RUNS_LOCK:
+        run = runtime._RUNS.get(run_id)
+        if run is None:
+            return None
+        return {
+            "status": run.get("status"),
+            "exit_code": run.get("exit_code"),
+            "output": [
+                runtime._redact(line)
+                for line in list(run.get("output") or [])[-_PROVISION_TAIL_LINES:]
+            ],
+        }
 
 
 async def _pod_provision_dismiss(name: str, run_id: str) -> dict:

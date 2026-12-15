@@ -32,6 +32,7 @@
  */
 import { LOCKED_FEATURE_PREVIEWS, controlLocked } from './editionLocks'
 import { safeGetItem, safeSetItem } from './safeStorage'
+import { registerModuleStateReset } from '../lib/moduleStateReset'
 
 /**
  * Fired on the window whenever a preview flag changes, so the nav rail updates
@@ -70,6 +71,10 @@ export const PREVIEW_SESSION_ENVIRONMENTS = `${PREVIEW_FLAG_PREFIX}session-envir
  * Hiding the UI is the smaller half. Default OFF.
  */
 export const PREVIEW_CONNECTED_COMPUTERS = `${PREVIEW_FLAG_PREFIX}connected-computers`
+
+/** App tools in a Bot's chat (`bot_chat_app_tools`): lets a ticked Bot use an
+ *  app's servers in its own chat. Gateway-side toggle; per-app tick on the app page. */
+export const PREVIEW_BOT_CHAT_APP_TOOLS = `${PREVIEW_FLAG_PREFIX}bot-chat-app-tools`
 
 /** Inbound webhooks (`/webhooks`): functional, not yet polished enough to ship. */
 export const PREVIEW_WEBHOOKS = `${PREVIEW_FLAG_PREFIX}webhooks`
@@ -223,6 +228,37 @@ export const PREVIEW_DASHBOARD_STALE_WAKE = `${PREVIEW_FLAG_PREFIX}dashboard-sta
 export const PREVIEW_CHAT_RUNTIME_SHARING = `${PREVIEW_FLAG_PREFIX}chat-runtime-sharing`
 
 /**
+ * KAS sub-agents: a KAS dashboard chat on the default agent runs the sub-agents
+ * that report back in the same reply inside the KAS engine instead of starting
+ * Kiro Crew's own. Server-only: the gateway reads
+ * `dashboard.feature_previews.kas_subagents` at each session start
+ * (`acp/kas_engine_subagents.kas_subagents_preview_on`), so nothing in the
+ * dashboard reads this key. Default OFF, and OFF is Kiro Crew's own sub-agents
+ * as before; a change applies to chats started after it.
+ */
+export const PREVIEW_KAS_SUBAGENTS = `${PREVIEW_FLAG_PREFIX}kas-subagents`
+
+/**
+ * Test pods use this computer's sign-in: a test pod's bundled KAS engine gets short-lived
+ * access tokens from this host's own Kiro Crew sign-in, so the pod needs no
+ * sign-in of its own. Server-only: the host gateway reads
+ * `dashboard.feature_previews.pod_host_sign_in` on each request
+ * (`kiro_crew/pod_host_sign_in.py`), so nothing in the dashboard reads this key.
+ * Default OFF, and OFF is a pod that signs in by itself as before.
+ */
+export const PREVIEW_POD_HOST_SIGN_IN = `${PREVIEW_FLAG_PREFIX}pod-host-sign-in`
+
+/**
+ * Installed Apps on the Crew API: an App the owner turns on gets its own Crew API
+ * grant, with the `permissions.crewApi` scopes the owner approved. Server-only: the
+ * gateway reads `dashboard.feature_previews.installed_app_crew_api` on each enable,
+ * token exchange and request (`kiro_crew/apps/crew_api_grant.py`), so nothing in the
+ * dashboard reads this key. Default OFF, and OFF is every App as before: no grant is
+ * made, and an existing one's token is refused.
+ */
+export const PREVIEW_INSTALLED_APP_CREW_API = `${PREVIEW_FLAG_PREFIX}installed-app-crew-api`
+
+/**
  * Worker grill: a conductor may offer to let two or three workers grill a costly
  * choice before it picks a path, answer a pick with a `[GRILL: {...}]` card line,
  * and dispatch one moderator worker that runs the fast talk
@@ -235,6 +271,28 @@ export const PREVIEW_CHAT_RUNTIME_SHARING = `${PREVIEW_FLAG_PREFIX}chat-runtime-
 export const PREVIEW_WORKER_GRILL = `${PREVIEW_FLAG_PREFIX}worker-grill`
 
 /**
+ * Usage limit windows: a Kiro usage limit that names its window (5-hour, weekly or
+ * monthly) shows which one ran out and when it resets, on the limit's error card
+ * and in the usage readout (`kiro_crew/usage_limit_contract.py`). Server-only: the
+ * gateway reads `dashboard.feature_previews.usage_limit_windows` through
+ * `usage_limit_windows_on`, and the dashboard renders what the gateway sends.
+ * Default OFF, and OFF is every limit and usage reading as before.
+ */
+export const PREVIEW_USAGE_LIMIT_WINDOWS = `${PREVIEW_FLAG_PREFIX}usage-limit-windows`
+
+/**
+ * Worker guidance for conductor chats (rfc-conductor-worker-profiles.md v0): named
+ * text files under `~/.kiro/crew/workers/` and `<workspace>/.kiro/crew/workers/`
+ * that a conductor hands one kind of worker, and `conductor.md` rules after the
+ * conductor's prompt. Has SERVER behavior: off, the gateway reads no guidance or
+ * rules file and refuses `work_dispatch(guidance=)` with `guidance_preview_off`
+ * (`kiro_crew/worker_guidance.py`). The dashboard reads it for the conductor
+ * composer's guidance chip and the Board's guidance chip. Default OFF, and OFF is
+ * `main`.
+ */
+export const PREVIEW_CONDUCTOR_WORKER_GUIDANCE = `${PREVIEW_FLAG_PREFIX}conductor-worker-guidance`
+
+/**
  * App browser SDK (rfc-app-sdk-browser.md): the `permissions.browser` verbs an app may use on
  * the browser tabs of its own slots, and the backend's `ctx.browser`. Has SERVER
  * behavior: off, the gateway builds no `ctx.browser` and an approved verb has no
@@ -243,11 +301,39 @@ export const PREVIEW_WORKER_GRILL = `${PREVIEW_FLAG_PREFIX}worker-grill`
 export const PREVIEW_APP_BROWSER_SDK = `${PREVIEW_FLAG_PREFIX}app-browser-sdk`
 
 /**
+ * Phone widgets: Bots may write home-screen widgets for the Kiro Mobile app.
+ * Has SERVER behavior: off, agents are not told about widgets and
+ * `dashboard_save` refuses them with `widgets_preview_off`
+ * (`kiro_crew/widgets_preview.py`). Nothing in the dashboard reads this key.
+ * Default OFF.
+ */
+export const PREVIEW_WIDGETS = `${PREVIEW_FLAG_PREFIX}widgets`
+
+/**
  * Visual refresh: a restyle of the dashboard that lands on `main` in pieces.
  * Default OFF, and OFF is the dashboard as it is on `main`. Nothing reads it
  * yet; shipping the refresh to everyone (retiring the flag) is its own decision.
  */
 export const PREVIEW_VISUAL_REFRESH = `${PREVIEW_FLAG_PREFIX}visual-refresh`
+
+/**
+ * Company sign-in: an edition may give an IAM Identity Center start URL its own
+ * sign-in profile. Has SERVER behavior: off, the gateway asks the edition for no
+ * profile (`kiro_crew/auth/login/endpoints.py`), and the sign-in form shows no
+ * company warning. Default OFF, and OFF is `main`.
+ */
+export const PREVIEW_CREW_CLIENT = `${PREVIEW_FLAG_PREFIX}crew-client`
+
+/**
+ * Worker status under the reply: one line under a conductor's latest finished
+ * reply saying how many of its workers need the person, have stalled, run or
+ * wait; a click opens the side panel on Workers (`CrewReplyStatus`). For a
+ * reader who cannot see the sidebar's conductor row: sidebar closed, a phone,
+ * split view. Dashboard-only: it reads the worker list the sidebar row already
+ * reads, so it adds no route and no poll. Default OFF, and OFF is the
+ * transcript as it is on `main`.
+ */
+export const PREVIEW_CREW_REPLY_STATUS = `${PREVIEW_FLAG_PREFIX}crew-reply-status`
 
 /**
  * Every live preview-flag key, the ones the gateway keeps. Each one's name (see
@@ -258,6 +344,7 @@ export const PREVIEW_VISUAL_REFRESH = `${PREVIEW_FLAG_PREFIX}visual-refresh`
  * {@link PREVIEW_INSTANCE_SESSIONS} is left out: the gateway never keeps it.
  */
 export const PREVIEW_FLAGS: readonly string[] = [
+  PREVIEW_BOT_CHAT_APP_TOOLS,
   PREVIEW_CONNECTED_COMPUTERS,
   PREVIEW_WEBHOOKS,
   PREVIEW_ARTIFACT_DEPLOY,
@@ -271,9 +358,17 @@ export const PREVIEW_FLAGS: readonly string[] = [
   PREVIEW_DASHBOARD_STALE_WAKE,
   PREVIEW_BRIDGE_APPROVALS,
   PREVIEW_CHAT_RUNTIME_SHARING,
+  PREVIEW_KAS_SUBAGENTS,
+  PREVIEW_POD_HOST_SIGN_IN,
+  PREVIEW_INSTALLED_APP_CREW_API,
   PREVIEW_WORKER_GRILL,
+  PREVIEW_CONDUCTOR_WORKER_GUIDANCE,
   PREVIEW_APP_BROWSER_SDK,
   PREVIEW_VISUAL_REFRESH,
+  PREVIEW_WIDGETS,
+  PREVIEW_CREW_CLIENT,
+  PREVIEW_CREW_REPLY_STATUS,
+  PREVIEW_USAGE_LIMIT_WINDOWS,
 ]
 
 /**
@@ -304,6 +399,7 @@ let persister: PreviewFlagPersister | null = null
 export function setPreviewFlagPersister(next: PreviewFlagPersister | null): void {
   persister = next
 }
+registerModuleStateReset(() => setPreviewFlagPersister(null))
 
 /**
  * Read a preview flag. Absent, unparseable, or storage-denied all mean OFF —

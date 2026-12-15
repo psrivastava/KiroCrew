@@ -460,6 +460,22 @@ def _session_token_header() -> dict[str, str]:
     return session_token_header(ctx.session_token if ctx is not None and ctx.from_gateway else "")
 
 
+def session_identity_headers(session_key: str) -> dict[str, str]:
+    """``X-Session-Key`` plus this caller's ``X-Session-Token``, for a direct sender.
+
+    For an in-sandbox sender that builds its own request rather than going
+    through :func:`_send`: it names the session the request acts for the same
+    way the verbs here do, so the gateway attributes it to that session and not
+    to the person. *session_key* is one the caller already resolved strictly.
+
+    Empty when there is no key, or the key cannot travel in a header, so such a
+    caller sends exactly the request it always sent.
+    """
+    if not session_key or _session_key_header_error(session_key):
+        return {}
+    return {"X-Session-Key": session_key, **_session_token_header()}
+
+
 def _transport_failure(message: str, mark: bool) -> dict:
     """Error payload for a request whose outcome is unknown.
 
@@ -504,6 +520,8 @@ def _http_error_body(exc: urllib.error.HTTPError) -> dict:
     on the backend's actual message), then the raw body text, then
     ``str(exc)`` — so a non-JSON or empty error response still yields a usable
     ``{"error": ...}`` payload instead of an opaque ``"HTTP Error 400"``.
+    A 5xx without that JSON body also carries ``server_fault``: aiohttp's page for
+    a route that raised, among others, so the route may have acted before it failed.
 
     An HTTP response body is content originating outside Kiro Crew, so the
     decoded message is redacted (``redact_exfiltration_urls`` +
@@ -518,11 +536,16 @@ def _http_error_body(exc: urllib.error.HTTPError) -> dict:
     message = raw or str(exc)
     counted = False
     code = ""
+    request_id = ""
+    replay = ""
+    replay_attempt: int | None = None
     hints: dict[str, str] = {}
+    answered = False
     if raw:
         try:
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and "error" in parsed:
+                answered = True
                 message = str(parsed["error"])
                 # Keep api_spawn's "already counted" marker, or spawn_run
                 # double-reconciles in-process rejections and closes waves early.
@@ -534,6 +557,20 @@ def _http_error_body(exc: urllib.error.HTTPError) -> dict:
                 raw_code = parsed.get("code")
                 if isinstance(raw_code, str) and _re.fullmatch(r"[a-z0-9_.-]{1,64}", raw_code):
                     code = raw_code
+                # The request id a replayed session-control refusal echoes, which is
+                # how ``mcp_session_once`` tells the first post's own refusal from a
+                # resend's. Kept only in the shape the tool mints.
+                raw_request_id = parsed.get("request_id")
+                if isinstance(raw_request_id, str) and _re.fullmatch(
+                    r"[0-9a-f]{32}", raw_request_id
+                ):
+                    request_id = raw_request_id
+                raw_replay = parsed.get("replay")
+                if raw_replay in ("first", "unsaved", "replayed"):
+                    replay = raw_replay
+                raw_attempt = parsed.get("replay_attempt")
+                if type(raw_attempt) is int and 0 <= raw_attempt < 100:
+                    replay_attempt = raw_attempt
                 # The how-to-retry text a refusal carries next to its sentence
                 # (deploy's "use ttl_hours=0" and the command to run). Redacted
                 # below with the message, since it is the same untrusted body.
@@ -545,58 +582,34 @@ def _http_error_body(exc: urllib.error.HTTPError) -> dict:
             pass
     message, _ = redact_exfiltration_urls(message)
     message, _ = redact_credentials(message)
-    if code == "internal_auth_mismatch":
-        # The auth layer's bare "Forbidden" looks like a permission denial on
-        # the tool's subject, but this is an instance mix-up: the credential
-        # this client read belongs to a different gateway generation than the
-        # one on the port it dialled. Rewritten here so every tool gets it from
-        # one place, and keyed on the CODE because a real permission denial has
-        # the same body.
-        message = (
-            "this client authenticated against the wrong Kiro Crew instance. "
-            "The credential it read does not match the gateway now serving that "
-            "port, usually because a second gateway started on this machine and "
-            "replaced the shared credential file. Restart the gateway (or target "
-            "the instance you meant) and retry; the gateway's security event log "
-            "records both credential fingerprints for the mismatch."
-        )
-    elif code == "internal_secret_missing":
-        message = (
-            "the gateway received no internal credential from this client. A "
-            "sandbox or harness mask that withholds it, or a desynchronized "
-            "credential listener, are possible causes. This is not a "
-            "second-gateway mix-up. The gateway's security event log marks "
-            "these denials as received=absent."
-        )
-    elif code in ("ipc_capability_invalid", "ipc_session_unbound", "ipc_session_mismatch"):
-        # The agent-socket capability this server holds does not admit it: the
-        # gateway that issued it is gone, or so is the session it names.
-        message = (
-            "this tool server's connection to the gateway does not admit it for this "
-            "session. Start a new session and retry."
-        )
-    elif code == "caller_record_missing":
-        message = (
-            "this session's cron or subagent record no longer exists; start a new "
-            "session before retrying the tool."
-        )
-    elif code == "unix_peer_unverified":
-        message = (
-            "the gateway could not verify this Unix-socket caller as the same local "
-            "user. Restart the gateway and start a new session; if the error persists, "
-            "make sure the client and gateway run as the same OS user."
-        )
-    elif code == "peer_session_mismatch":
-        message = (
-            "this Unix-socket caller is bound to a different session than the "
-            "X-Session-Key it declared. Restart the affected session, or start a new "
-            "one, before retrying the tool."
-        )
+    # In-function: a module-scope import would be served on the mcp_core facade.
+    from kiro_crew.auth_refusal_text import auth_refusal_text
+
+    explained = auth_refusal_text(code)
+    if explained:
+        # Every internal tool receives the auth layer's bare "Forbidden", which
+        # reads as a permission decision about the tool's own subject and sends
+        # the reader after the wrong bug. Rewritten HERE because all tool call
+        # sites already flow through this decoder, so one lookup covers them
+        # instead of one branch per tool -- and it is keyed on the CODE, since a
+        # genuine permission denial produces the same body and must not be given
+        # this explanation. The CLI reads the same table.
+        message = explained
     out: dict = {"error": message}
+    if not answered and exc.code >= 500:
+        # The replay table keeps a route that raised as an unknown outcome, and
+        # ``mcp_session_once`` reads this mark the same way.
+        out["server_fault"] = True
     if counted:
         out["counted"] = True
     if code:
         out["code"] = code
+    if request_id:
+        out["request_id"] = request_id
+    if replay:
+        out["replay"] = replay
+    if replay_attempt is not None:
+        out["replay_attempt"] = replay_attempt
     for key, value in hints.items():
         value, _ = redact_exfiltration_urls(value)
         value, _ = redact_credentials(value)
@@ -889,11 +902,18 @@ def _put(path: str, body: dict | None = None, session_key: str | None = None) ->
     return _send(path, data=data, headers=headers, method="PUT")
 
 
-def _delete(path: str, body: dict | None = None, *, session_key: str | None = None) -> dict:
+def _delete(
+    path: str,
+    body: dict | None = None,
+    *,
+    session_key: str | None = None,
+    mark_transport_error: bool = False,
+) -> dict:
     """DELETE a loopback gateway path with the internal-secret handshake.
 
     ``session_key``: as in :func:`_patch`. A caller gated on
     :func:`_resolve_session_key_strict` must send the key it verified.
+    ``mark_transport_error``: as in :func:`_post`, opt-in per verb.
     """
     data = json.dumps(body or {}).encode() if body else None
     headers = {
@@ -909,4 +929,11 @@ def _delete(path: str, body: dict | None = None, *, session_key: str | None = No
         headers["X-Session-Key"] = sk
     if data:
         headers["Content-Type"] = "application/json"
-    return _send(path, data=data, headers=headers, method="DELETE", timeout=10)
+    return _send(
+        path,
+        data=data,
+        headers=headers,
+        method="DELETE",
+        timeout=10,
+        mark_transport_error=mark_transport_error,
+    )

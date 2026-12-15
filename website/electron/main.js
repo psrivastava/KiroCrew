@@ -66,6 +66,11 @@ const {
   selectLaunchPort,
 } = require("./host-config");
 const { isLocalGatewayEnabled } = require("./local-gateway");
+const {
+  createDesktopSharing,
+  menuVisibility,
+  sharingSwitchOn,
+} = require("./connected-computers-desktop");
 const { seedRenamedStore } = require("./store-rename");
 const { STORE_FILE_MODE, tightenStoreFileMode } = require("./store-file-mode");
 const { resolveHome } = require("./home-dir");
@@ -73,7 +78,7 @@ const { internalSecretFor } = require("./local-token");
 const { identityFamily } = require("./instance-guard");
 const { isCCrew, ccrewAppName, CCREW_DEFAULT_PORT } = require("./ccrew-identity");
 const { EDITION_LTS, readBakedEdition } = require("./edition");
-const { describeSingletonLock } = require("./singleton-lock");
+const { describeLostLock } = require("./singleton-lock");
 const { startLinuxDesktopIntegration } = require("./linux-desktop-integration");
 const { describeChromiumSandboxOff, showChromiumSandboxNotice } = require("./chromium-sandbox-notice");
 const { findKirocrewBin } = require("./find-bin");
@@ -87,6 +92,7 @@ const { armCrashCollector, collectCrashReports } = require("./crash-collector");
 const { initGpuPolicy } = require("./disable-gpu");
 const { applyAuthServerAllowlist } = require("./auth-allowlist");
 const { initGpuCrashFallback } = require("./gpu-crash-fallback");
+const { isRelaunching, watchRelaunch } = require("./relaunch-intent");
 const { cancelPendingTrayHide } = require("./hide-to-tray");
 const { exitImmersiveModes } = require("./blocking-prompt");
 const { createMetricsRecorder } = require("./perf-metrics");
@@ -139,6 +145,8 @@ const {
 } = require("./shell-bundle-watch");
 const { createWindowLifecycle } = require("./window-lifecycle");
 const { createIpcRegistrar } = require("./ipc-registrar");
+const { registerSignInAgain } = require("./sign-in-again");
+const { registerComputerUseGrant } = require("./computer-use-grant");
 const { createDownloadExpectations } = require("./download-expectations");
 const { installEarlyBootGuard } = require("./early-boot-guard");
 
@@ -185,7 +193,9 @@ const store = new Store({
     lastNudgedVersion: "",
     themeAccent: "",
     updateChannel: "",
-    autoDownloadUpdates: true,
+    // No autoDownloadUpdates default: the app's auto-download follows the
+    // gateway's overnight_update switch (runtime/update/overnight.js), and an
+    // old stored false is never read.
     runLocalGateway: true,
     // "background" or "quit". See close-action.js.
     closeAction: "background",
@@ -350,6 +360,17 @@ function readInternalSecret(gatewayUrl) {
 }
 
 let isQuitting = false;
+// Why this quit happens, for the gateway: only a quit the user chose ends the YOLO
+// and chat trust it keeps across every other exit. An update's quit and the OS
+// ending the session are not one. On macOS and Linux powerMonitor's `shutdown` says
+// the OS is ending it (watched once the app is ready); on Windows `before-quit` is
+// not emitted for a shutdown, restart or log off at all. The managed update lane
+// reads `osSessionEnding` too: a session end's quit runs no update command.
+let quittingForUpdate = false;
+let osSessionEnding = false;
+// A relaunch (GPU fallback, update Restart now, the dashboard relaunch, a managed
+// apply) is a restart, not a user stop: every `app.relaunch()` is noted.
+watchRelaunch(app);
 let desktopMetricsRecorder = null;
 let windows = null;
 // The kirocrew:// deep-link handler (armed by the single-instance winner below).
@@ -462,17 +483,13 @@ const requestQuit = () => {
 onQuitForUpdate(electron.autoUpdater, () => {
   if (!isQuitting) glog("update: installer is quitting the app; window closes no longer hide to tray");
   isQuitting = true;
+  quittingForUpdate = true;
 });
 
 // Only the lock winner may arm native logging. A rejected second instance must
 // not rotate chromium.log out from under the primary process.
 if (!app.requestSingleInstanceLock()) {
-  const userDataDir = app.getPath("userData");
-  glog(
-    "single-instance lock held by another process; exiting. If no Kiro Crew window is open, "
-      + "a crash may have left a stale SingletonLock in " + userDataDir + ". "
-      + describeSingletonLock({ userDataDir }),
-  );
+  glog(describeLostLock({ userDataDir: app.getPath("userData") }));
   app.exit(0);
 } else {
   // Record the moment this build became able to collect crashes, BEFORE the
@@ -557,10 +574,14 @@ if (!app.requestSingleInstanceLock()) {
   // when no listener is attached.
   deepLinks = createDeepLinkHandler({ deliver: deliverDeepLink, log: glog });
   installDeepLinks({ app, handler: deepLinks, log: glog });
+  // The close notice's click waits for the same ack (close-hide-notice.js).
   installNavigateReady({
     app,
     ipcMain,
-    handler: deepLinks,
+    handler: {
+      navigateReady: () => { deepLinks.navigateReady(); windows?.closeHideNavigation.navigateReady(); },
+      navigationStarted: () => { deepLinks.navigationStarted(); windows?.closeHideNavigation.navigationStarted(); },
+    },
     isDashboardContents: (contents) => Boolean(contents) && contents === mainDashboardContents(),
   });
   // On Windows and Linux the URL that launched THIS instance is in its own
@@ -633,8 +654,51 @@ const gateway = createGatewaySupervisor({
   predictLocalPort: () => fallbackLocalPort(store, glog),
   // The respawned backend can be healthy while this app's own bundle is gone.
   onStaleBundleRespawn: () => shellBundleWatch.checkNow(),
+  // The tray's quit label depends on a gateway this app started: re-read it on
+  // every spawn, exit, stop or switch to a remote gateway.
+  onOwnedGatewayChange: () => windows?.refreshTrayMenu(),
   currentThemeSplash: () => themeSplashUrl(app.getPath("userData")),
+  readInternalSecret,
+  onConnectedComputersState: (state) => {
+    windows?.menu.setSharingMenu(menuVisibility(state));
+  },
 });
+
+// Connected computers (issue 29949), Linux only and only without a local
+// gateway (a window on a Remote Crew only): this app supervises the local
+// controller itself and offers it from the native menu; no page can reach it.
+// The preview switch is read by the host before it starts, off the main
+// thread; the menu items stay hidden unless the host runs, so with the preview
+// off nothing is shown and no host runs.
+const desktopSharing = process.platform !== "linux" || isLocalGatewayEnabled(store)
+  ? null
+  : createDesktopSharing({
+    dialog,
+    host: gateway.connectedComputers(),
+    getWindow: () => windows?.focusedDashboardWindow() || windows?.getMainWindow() || null,
+    getTargetPort: () => sharingTargetPort(),
+    getBundledCli: () => gateway.connectedComputersCli(),
+    log: glog,
+  });
+
+/** The local port of the focused dashboard's crew: its own forward, never a page value. */
+function sharingTargetPort() {
+  const win = windows?.focusedDashboardWindow();
+  const wc = win && win._mcView && win._mcView.webContents;
+  if (wc && !wc.isDestroyed()) {
+    const port = Number.parseInt(defaultedPort(wc.getURL()), 10);
+    if (Number.isInteger(port) && port > 0) return port;
+  }
+  return PORT;
+}
+
+/** A remote-crew edit: re-send the connections, or start the host for the first one. */
+function syncConnectedComputers() {
+  if (!desktopSharing || isQuitting) return;
+  const host = gateway.connectedComputers();
+  if (host.state() === "running") void host.syncInstances();
+  else host.start();
+}
 
 // Shared single-use registry of downloads the renderer explicitly asked for.
 // The ipc bridge registers an expectation when the export path announces a
@@ -655,9 +719,13 @@ windows = createWindowLifecycle({
   fetchRemoteToken: (...args) => gateway.fetchRemoteToken(...args),
   isQuitting: () => isQuitting,
   requestQuit,
+  stopsGatewayOnQuit: () => gateway.stopsGatewayOnQuit(),
   connectWindow: (...args) => gateway.connect(...args),
   syncTunnel: () => gateway.syncTunnel(),
+  // Every saved or cleared connection, any window's: the sharing host lists them all.
+  onConnectionEdited: syncConnectedComputers,
   downloadExpectations,
+  desktopSharing,
 });
 
 const ipcRegistrar = createIpcRegistrar({
@@ -671,10 +739,12 @@ const ipcRegistrar = createIpcRegistrar({
   closeCrewCompanionForUpdate,
   reopenCrewCompanionAfterUpdate,
   crashScan: scanCrashArtifacts,
+  nativeLoggingStatus: () => nativeLogging,
   downloadExpectations,
   readInternalSecret,
   fetchGatewayAuth: () => fetchMochiGatewayAuth(BACKEND_URL),
   cookieHeader: sessionCookieHeader,
+  isOsSessionEnding: () => osSessionEnding,
 });
 
 /**
@@ -800,6 +870,11 @@ app.whenReady().then(async () => {
   } catch (error) {
     glog("power: could not watch for resume: " + (error && error.message));
   }
+  try {
+    electron.powerMonitor.on("shutdown", () => { osSessionEnding = true; });
+  } catch (error) {
+    glog("power: could not watch for shutdown: " + (error && error.message));
+  }
 
   // A dictation left running when the person locks the screen keeps the
   // microphone open in an empty room; the dashboard stops it on this message.
@@ -865,7 +940,6 @@ app.whenReady().then(async () => {
       probeLockHolder: () => gateway.probePrimaryLockHolder(),
       stopCommand: `kirocrew stop --port ${PORT}`,
     }),
-    Notification: electron.Notification,
     showApplying: (version) => installSplash.show(version),
   });
   if (startupApply.outcome === "relaunching") return;
@@ -875,6 +949,25 @@ app.whenReady().then(async () => {
   // Security and every non-update bridge are installed before the first
   // dashboard or untrusted browser WebContents can be created.
   ipcRegistrar.registerShell();
+  // Behind the registrar's own local-dashboard gate; see sign-in-again.js.
+  registerSignInAgain({
+    ipcMain: electron.ipcMain,
+    assertLocalDashboard: ipcRegistrar.assertLocalDashboard,
+    backendUrl: BACKEND_URL,
+    mintLocalToken: (url) => gateway.mintLocalToken(url),
+  });
+  // Behind the same gate, and before the first dashboard window so its first
+  // click is seen; see computer-use-grant.js.
+  registerComputerUseGrant({
+    ipcMain: electron.ipcMain,
+    app,
+    assertLocalDashboard: ipcRegistrar.assertLocalDashboard,
+    getGatewayOwnership: () => gateway.getGatewayOwnership(),
+    ownsLocalListener: () => gateway.ownsLocalListener(),
+    systemPreferences: electron.systemPreferences,
+    platform: process.platform,
+    log: glog,
+  });
   windows.syncTray();
   const mainWindow = windows.createMainWindow();
   // Only now: destroying the hidden install window while it is the last one
@@ -953,6 +1046,16 @@ app.whenReady().then(async () => {
 
   await gateway.start();
   await gateway.connect(mainWindow);
+  // After the window's crew answers, so the host's first SSH use never races
+  // the launch's own tunnel. Never with the preview off (no desktopSharing);
+  // false (nothing started) off Linux or with no Remote Crew configured; the
+  // menu stays hidden then.
+  if (!desktopSharing || !gateway.connectedComputers().start()) {
+    // No host reads the switch this launch: read it here, off the main thread.
+    // A read that finds it off records the Off in the data home itself (every
+    // active grant is revoked there); an unknown read changes nothing.
+    void sharingSwitchOn({ readPreview: gateway.connectedComputersPreview });
+  }
   // Armed for every launch mode, including a service-managed or adopted
   // gateway, whose backend never reports a stale bundle to this process.
   shellBundleWatch.start();
@@ -968,6 +1071,8 @@ app.whenReady().then(async () => {
     log: glog,
   });
   if (cleared && !mainWindow.isDestroyed()) await gateway.connect(mainWindow);
+  // After the cache clear, so a restored window does not load from the cache it drops.
+  windows.connectionWindows.restore();
 
   // Each app's shortcut bindings, apart from the shell's own settings. A store that
   // cannot open leaves the host on an in-memory one.
@@ -1015,8 +1120,8 @@ app.whenReady().then(async () => {
       preloadPath: path.join(__dirname, "app-window-preload.js"),
       log: glog,
       displayMemoryPath: appWindowDisplays,
-      showDashboardSession: (slotKey) => openDashboardSession(
-        windows.focusedDashboardWindow() || null, BACKEND_URL, slotKey, SURFACE_APP,
+      showDashboardSession: (slotKey, crewId) => openDashboardSession(
+        windows.focusedDashboardWindow() || null, BACKEND_URL, slotKey, SURFACE_APP, crewId,
       ),
       openExternal: (url) => openExternalSafely(shell.openExternal, url, glog),
       // Which crew each app's windows show is this computer's choice, kept by the shell.
@@ -1059,7 +1164,22 @@ app.on("before-quit", () => {
   } catch {
     // Best effort during quit.
   }
-  gateway.stopOnQuit();
+  // Every window is still open here on a relaunch's quit, so the connection
+  // windows are kept for the next launch to reopen; a user's Quit forgets them.
+  try {
+    windows.connectionWindows.rememberOnQuit(isRelaunching());
+  } catch {
+    // Best effort during quit.
+  }
+  // Ends the host's stdin lifeline: its connectors stop, every grant is kept.
+  // Only a launch that started the host has one to stop.
+  if (desktopSharing) gateway.connectedComputers().stop();
+  // A relaunch tells the gateway too, so the chats its stop cuts resume at the
+  // next start even when the app comes back on the same build.
+  gateway.stopOnQuit({
+    userStop: !quittingForUpdate && !osSessionEnding && !isRelaunching(),
+    restart: isRelaunching(),
+  });
 });
 
 // Release only the shell summon accelerator. Mochi owns and removes its own

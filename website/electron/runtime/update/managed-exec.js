@@ -104,7 +104,11 @@ function createManagedExec({ managed, managedPath, log }) {
   // the size of `out`. The output TEXT is never logged: an update tool can
   // print credential URLs or tokens, and no redactor here covers them. Check
   // runs pass no label, so the periodic check poll adds no lines.
-  const runManagedCommand = (command, { timeout, label } = {}) => new Promise((resolve) => {
+  // `installedOnly` asks a check command to report only a version already
+  // installed beside the running one, with no remote lookup (the overnight
+  // update's later looks). A fixed flag the command may honour, never a value
+  // read from the app's environment; a command that ignores it runs in full.
+  const runManagedCommand = (command, { timeout, label, installedOnly = false } = {}) => new Promise((resolve) => {
     const cp = require("child_process");
     let out = "";        // combined stdout+stderr; its size is logged for a labelled run
     let outStdout = "";  // stdout ONLY, for deriving the check's version
@@ -172,7 +176,7 @@ function createManagedExec({ managed, managedPath, log }) {
       child = cp.spawn(command, { // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
         shell: managedShell(),
         cwd: "/",
-        env: managedEnv(),
+        env: installedOnly ? { ...managedEnv(), KIROCREW_UPDATE_CHECK_SCOPE: "installed" } : managedEnv(),
       });
     } catch (err) {
       log.error("[update] managed command spawn threw", err);
@@ -187,8 +191,36 @@ function createManagedExec({ managed, managedPath, log }) {
     // not when its pipes close: a background helper the command left behind
     // can hold the pipes open past the deadline after a clean exit, and that
     // run finished in time.
+    //
+    // On Windows the child is cmd.exe, and child.kill() ends cmd.exe alone:
+    // the command it started survives and keeps the pipes open, so `close`
+    // (and this promise) waits for that command to end by itself. taskkill /T
+    // follows the kernel's parent links from cmd.exe and ends the whole tree.
+    // The pid is still ours when the timer fires: the timer is cancelled on
+    // `exit`, and until then Node holds the process handle, so Windows cannot
+    // reuse the pid. taskkill is named by path under the same SystemRoot
+    // anchor as the shell, and a taskkill that cannot run falls back to the
+    // single kill. That fallback is logged first, at error like this file's
+    // other failures (the start-time log has no warn), with taskkill's exit
+    // code, its spawn error code or the signal its own bound sent; never the
+    // message, which carries the path and taskkill's output.
+    const killOnTimeout = () => {
+      if (process.platform !== "win32" || !child.pid) { child.kill(); return; }
+      const singleKill = (err) => {
+        log.error(`[update] managed command tree kill failed: ${err.code ?? err.signal}; single kill used`);
+        child.kill();
+      };
+      try {
+        const taskkill = `${process.env.SystemRoot || "C:\\Windows"}\\System32\\taskkill.exe`;
+        cp.execFile(taskkill, ["/T", "/F", "/PID", String(child.pid)], { windowsHide: true, timeout: 10000 }, (err) => {
+          if (err) singleKill(err);
+        });
+      } catch (err) {
+        singleKill(err);
+      }
+    };
     if (timeout) {
-      timer = setTimeout(() => { timedOut = true; child.kill(); }, timeout);
+      timer = setTimeout(() => { timedOut = true; killOnTimeout(); }, timeout);
       child.on("exit", () => clearTimeout(timer));
     }
     if (child.stdout) child.stdout.on("data", onStdout);

@@ -99,7 +99,12 @@ class TestPermit:
         permit.release()
         permit.release()
         assert gate.in_flight == 0
-        assert gate.snapshot()["outcomes"] == {"success": 1, "failure": 0, "neutral": 0}
+        assert gate.snapshot()["outcomes"] == {
+            "success": 1,
+            "failure": 0,
+            "neutral": 0,
+            "refused": 0,
+        }
 
     @pytest.mark.asyncio
     async def test_release_without_settle_records_neutral(self) -> None:
@@ -184,7 +189,12 @@ class TestCancellation:
         assert gate.queued == 0
         held.release()
         assert gate.in_flight == 0
-        assert gate.snapshot()["outcomes"] == {"success": 0, "failure": 0, "neutral": 1}
+        assert gate.snapshot()["outcomes"] == {
+            "success": 0,
+            "failure": 0,
+            "neutral": 1,
+            "refused": 0,
+        }
         assert gate.snapshot()["cancelled"] == 1
 
     @pytest.mark.asyncio
@@ -484,6 +494,7 @@ class TestInitializeWatcher:
             assert permit.outcome == adm.OUTCOME_SUCCESS
         # 8.0/10 and 25/30 reach 80% of their own deadline; 7.9/10 and 20/30 do not.
         assert gate.snapshot()["slow_inits"] == 2
+        assert gate.snapshot()["slow_init_pools"] == 1, "both came from pool 'p'"
         clock[0] += adm.SLOW_INIT_WINDOW_SECS + 1
         assert gate.snapshot()["slow_inits"] == 0
 
@@ -1252,6 +1263,34 @@ class TestAcquireBackendOrder:
         assert admission.gate.snapshot()["outcomes"]["neutral"] == 1
 
     @pytest.mark.asyncio
+    async def test_a_fork_refused_for_want_of_memory_counts_whichever_pool_asked(
+        self, monkeypatch
+    ) -> None:
+        """One pool's own fork failures are one pool; a pressure errno is the host's."""
+        from kiro_crew.mcp_gateway.pool import BackendPool
+
+        pool = BackendPool(max_backends=4)
+        admission = _admission(capacity=2, max_procs=4)
+        monkeypatch.setattr(gw, "_declared_env_to_forward", lambda k: {})
+        monkeypatch.setattr(gw, "resolve_secret_uris", lambda env, home: (env, []))
+        key = PoolKey.from_register(_register_frame())
+
+        async def fork_refused(code: int) -> None:
+            refused = AsyncMock(side_effect=OSError(code, errno.errorcode[code]))
+            monkeypatch.setattr(gw, "spawn_backend", refused)
+            with pytest.raises(OSError):
+                await gw._acquire_backend(pool, key, _resolver, admission=admission)
+            refused.assert_awaited_once()
+
+        await fork_refused(errno.ENOENT)
+        await fork_refused(errno.ENOENT)
+        assert admission.gate.snapshot()["failing_pools"] == 1, "a missing binary is that server's"
+        await fork_refused(errno.ENOMEM)
+        await fork_refused(errno.EAGAIN)
+        assert admission.gate.snapshot()["failing_pools"] == 3
+        assert admission.gate.snapshot()["outcomes"]["failure"] == 4
+
+    @pytest.mark.asyncio
     async def test_prewarm_settles_neutral_at_once_and_a_stub_spawn_watches_initialize(
         self, monkeypatch
     ) -> None:
@@ -1377,6 +1416,38 @@ class TestAcquireBackendOrder:
         # A backend that died for any other reason does not stretch the deadline.
         other = PoolKey.from_register(_register_frame(server_name="other"))
         assert admission.initialize_timeout_for(other) == 10.0
+        await admission.close()
+
+    @pytest.mark.asyncio
+    async def test_reaped_keys_that_never_come_back_ready_are_capped(self) -> None:
+        """Keys that are reaped and never ready again do not pile up forever.
+
+        Each one is stored as a fixed-size digest, and past the cap the key
+        reaped longest ago is forgotten first.
+        """
+        from kiro_crew.mcp_gateway.backend_handshake import INITIALIZE_DEADLINE_REASON
+
+        admission = _admission(initialize_timeout_secs=10.0)  # flake-ok: only compared
+        cap = adm.INIT_DEADLINE_REAP_KEYS_MAX
+        never = asyncio.Event()
+        keys = [("server-" + "x" * 4096, i) for i in range(cap + 5)]
+        for key in keys:
+            done = asyncio.Event()
+            done.set()
+            admission.track_initialize(
+                key,
+                init_done=done,
+                outcome=lambda: ("failed", INITIALIZE_DEADLINE_REASON),
+                process_exited=never.wait,
+            )
+            await _settle()
+
+        assert len(admission._deadline_reaps) == cap
+        assert all(len(slot) == 64 for slot in admission._deadline_reaps)
+        assert admission.initialize_timeout_for(keys[0]) == 10.0, "oldest forgotten"
+        assert admission.initialize_timeout_for(keys[4]) == 10.0
+        assert admission.initialize_timeout_for(keys[5]) > 10.0, "newer kept"
+        assert admission.initialize_timeout_for(keys[-1]) > 10.0
         await admission.close()
 
 

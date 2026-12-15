@@ -133,7 +133,9 @@ This unsigned request works only with a bearer-only source (`require_signature: 
 | `timeoutSeconds` | integer-coercible value | `599` | Converted with `int()`, then clamped to the range 60–3593. Values outside it are silently clamped, not rejected; a value `int()` rejects is a 400. |
 | `wait` | integer-coercible value | none | Seconds to hold the request for the answer, at most 300. Honoured only while `hooks.return_answer` is on; see [Waiting for the answer](#waiting-for-the-answer). Never a 400: a value that cannot be honoured is dropped and named in `warning`. |
 
-The `Authorization: Bearer <token>` header is the documented form.
+The `Authorization: Bearer <token>` header is the documented form. The scheme
+word is read in any letter case and with any number of spaces before the token,
+as the rest of the gateway reads a bearer; the token itself must match exactly.
 `X-KiroCrew-Token: <token>` is accepted as an equivalent.
 
 ### Responses
@@ -193,9 +195,19 @@ breaking the others.
 - A source that keeps presenting bad tokens is throttled — 10 failures in a
   minute earns a `429` for five minutes. The source is the immediate TCP peer;
   untrusted forwarded-address headers are deliberately ignored. Consequently,
-  callers behind one reverse proxy share a throttle bucket. Configure a trusted
-  proxy's own per-client rate limit if that deployment needs isolation. This is
-  an abuse damper, not a security boundary; the boundary is the token itself.
+  every caller that reaches the gateway from the same address shares one
+  throttle bucket. That includes all callers behind one reverse proxy and all
+  callers through an SSH tunnel to a loopback-bound gateway, which all arrive
+  from `127.0.0.1`. The throttle is checked before the token is read, so while a
+  bucket is blocked every request from that address gets the same `429`,
+  including requests with a valid token and signature, until the five minutes
+  pass. A request that passes every check clears its address's failure count,
+  but it cannot lift a block that is already in place. A proxy's per-client rate
+  limit lowers how often a shared bucket trips but does not prevent it. If
+  integrations must not affect each other, each one must reach the gateway from
+  its own source address; a second SSH tunnel does not give one, because it
+  also arrives from `127.0.0.1`. This is an abuse damper, not a security boundary; the boundary is the
+  token itself.
 - A token can additionally **require a signed request**, which is the default for
   newly minted tokens. See [Request signing](#request-signing).
 
@@ -442,7 +454,11 @@ on timeout, and on error alike. There is no conversation to come back to.
 This is the same model subagents use, and it is why the `sessionKey` is a routing
 key rather than a handle: two calls with the same `sessionKey` are two unrelated
 turns, not a thread. Anything the second turn needs to know, the first turn has
-to have written down.
+to have written down. One exception: a turn that ends while a sub-agent it
+started still owes it a report keeps its conversation for that report. The next
+call that reuses the `sessionKey` continues that conversation, even when the
+report has already arrived. That call's own end forgets it, unless sub-agent
+work is still owed then.
 
 Before the first prompt of a new session, the run waits up to 30 seconds for
 every MCP server the agent spec declares to report that it started, failed or
@@ -527,7 +543,7 @@ The agent pushes a branch and opens a pull request, then calls:
 ```json
 {
   "hook_id": "review:pr-123",
-  "context_summary": "Opened PR #123 (fix/upload-limit) on kirodotdev/KiroCrew. Worktree /home/me/wt-upload-limit, branch fix/upload-limit, head 4f2b91a. Added a token-bucket limiter to api_file_upload. Pending: static analysis. When findings arrive, fix Critical/High in that worktree, amend the single commit, force-push with lease, and report what was left unfixed."
+  "context_summary": "Opened PR #123 (fix/upload-limit) on kirodotdev/KiroCrew. Worktree /home/me/wt-upload-limit, branch fix/upload-limit, head 4f2b91a. Added a token-bucket limiter to api_upload. Pending: static analysis. When findings arrive, fix Critical/High in that worktree, amend the single commit, force-push with lease, and report what was left unfixed."
 }
 ```
 
@@ -554,7 +570,7 @@ curl -X POST http://127.0.0.1:5476/api/hooks/agent \
   -H "Authorization: Bearer $KIROCREW_WEBHOOK_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-        "message": "Analysis complete on PR 123.\nHIGH src/kiro_crew/dashboard/handlers/files.py:212 unbounded read before limit check\nMEDIUM test/test_files.py:88 missing negative case",
+        "message": "Analysis complete on PR 123.\nHIGH src/kiro_crew/dashboard/file_api/desktop.py:212 unbounded read before limit check\nMEDIUM test/test_files.py:88 missing negative case",
         "sessionKey": "hook:review:pr-123",
         "name": "Review Bot",
         "timeoutSeconds": 1800

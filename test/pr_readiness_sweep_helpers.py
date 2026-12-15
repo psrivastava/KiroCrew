@@ -105,10 +105,11 @@ exit 90
 # form (`statuses.json`, `check_runs.json`) and the translation happens here, so a
 # test still reads as "a failure published at T, a check completed at T+1".
 #
-# Two queries are served, told apart by the query text: the pull-request page and
-# the per-commit rollup-contexts page. Both page for real, at the 25-PR and
-# 100-context sizes the scanner asks for, so the scanner's paging is exercised by
-# these behavioural tests and not only by its unit tests.
+# Three queries are served, told apart by the query text: the pull-request page,
+# the per-commit rollup-contexts page, and the disposition batch. The first two
+# page for real, at the page size the scanner asks for and at 100 contexts, so
+# the scanner's paging is exercised by these behavioural tests and not only by
+# its unit tests.
 GRAPHQL_STUB = '''#!/usr/bin/env python3
 """Answer `gh api graphql` from the sweep tests REST-shaped fixtures."""
 
@@ -116,11 +117,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 FIXTURES = Path(os.environ["FIXTURES"])
-PR_PAGE = 25
 CONTEXTS_PAGE = 100
 
 # Old, non-failure-class filler, used only to push the fixture's SECOND check-run
@@ -192,6 +193,61 @@ def _contexts(nodes, offset):
     }
 
 
+def _scan_reads():
+    """What the scan's two optional fields answer, or None to answer without them.
+
+    Absent: this server does not know the fields, which is the shape the plain
+    query gets and the one in which the sweep makes its REST reads.
+    """
+    return _read("scan_reads.json", None)
+
+
+def _descriptions():
+    payload = _read("status_payload.json", {})
+    return {entry.get("context"): entry.get("description") for entry in payload.get("statuses", [])}
+
+
+def _comments():
+    """The `comments(first: 1, orderBy: UPDATED_AT DESC)` connection."""
+    reads = _scan_reads()
+    if "newest_comment_at" in reads:
+        newest = reads["newest_comment_at"]
+        return None if newest == "__null__" else {"nodes": [{"updatedAt": newest}]}
+    stamps = [
+        comment.get("updated_at")
+        for page in _read("comments.json", [])
+        for comment in page
+        if comment.get("updated_at")
+    ]
+    return {"nodes": [{"updatedAt": max(stamps)}] if stamps else []}
+
+
+def _dispositions(args, query):
+    """The disposition batch: each `p<i>` pull request's most recently updated comments.
+
+    Served from `comments.json`, newest-updated first, as many as the query's
+    `comments(first: N)` asks for. A `dispositions` key of "__fail__" in
+    `scan_reads.json` adds an error the scan cannot place on any pull request,
+    so it answers none of them and the sweep reads the comments over REST. An
+    error beside usable data is not retried, so the case costs no backoff.
+    """
+    first = int(re.search(r"comments\\(first: ([0-9]+)", query).group(1))
+    stamped = [
+        comment
+        for page in _read("comments.json", [])
+        for comment in page
+        if comment.get("updated_at")
+    ]
+    stamped.sort(key=lambda comment: comment["updated_at"], reverse=True)
+    nodes = [{"updatedAt": c["updated_at"], "body": c.get("body") or ""} for c in stamped]
+    connection = {"pageInfo": {"hasNextPage": len(nodes) > first}, "nodes": nodes[:first]}
+    count = sum(1 for name in args if re.fullmatch(r"n[0-9]+", name))
+    answer = {"data": {"repository": {"p%d" % i: {"comments": connection} for i in range(count)}}}
+    if (_scan_reads() or {}).get("dispositions") == "__fail__":
+        answer["errors"] = [{"message": "Something went wrong while executing your query."}]
+    return answer
+
+
 def _commit(pr):
     sha = str(pr.get("headRefOid", ""))
     contexts = [
@@ -202,6 +258,10 @@ def _commit(pr):
         }
         for entry in _statuses(sha)
     ]
+    if _scan_reads() is not None:
+        descriptions = _descriptions()
+        for context in contexts:
+            context["description"] = descriptions.get(context["context"])
     return {
         "status": {"contexts": contexts},
         "statusCheckRollup": {"contexts": _contexts(_check_nodes(), 0)},
@@ -211,7 +271,7 @@ def _commit(pr):
 def _pr_page(args):
     prs = _read("prs.json", [])
     offset = int(args["cursor"].split("-")[-1]) if "cursor" in args else 0
-    window = prs[offset : offset + PR_PAGE]
+    window = prs[offset : offset + int(args["first"])]
     end = offset + len(window)
     nodes = [
         {
@@ -226,6 +286,9 @@ def _pr_page(args):
         }
         for pr in window
     ]
+    if _scan_reads() is not None:
+        for node in nodes:
+            node["comments"] = _comments()
     return {
         "data": {
             "repository": {
@@ -253,7 +316,12 @@ def main() -> int:
         return 1
     args = _args()
     query = args.get("query", "")
-    payload = _pr_page(args) if "pullRequests(" in query else _contexts_page(args)
+    if "pullRequests(" in query:
+        payload = _pr_page(args)
+    elif "pullRequest(number:" in query:
+        payload = _dispositions(args, query)
+    else:
+        payload = _contexts_page(args)
     json.dump(payload, sys.stdout)
     return 0
 
@@ -348,6 +416,9 @@ class Runner:
         running_checks: int = 0,
         rate_remaining: int | None = None,
         rate_limit: int = 15000,
+        scan_reads: bool = False,
+        scan_newest_comment_at: str | None = None,
+        scan_dispositions_fail: bool = False,
     ) -> list[str]:
         """Run the sweep over ONE pull request; return the dispatches recorded.
 
@@ -373,6 +444,17 @@ class Runner:
         `running_checks` adds that many check-runs that are still in progress,
         and `rate_remaining` / `rate_limit` are what `/rate_limit` reports for
         the core pool (``rate_remaining=None``: the read fails).
+
+        `scan_reads=True` makes the GraphQL stub answer the scan's two optional
+        fields from these same fixtures: each status's description, and the
+        newest `updated_at` across the issue comments. False answers without
+        them, as the plain query is answered, and the sweep then makes its
+        REST reads. `scan_newest_comment_at` replaces the comment timestamp the
+        stub would derive (``"__null__"`` nulls the whole connection). With
+        `scan_reads=True` the stub also answers the scan's disposition batch
+        from the comment fixture; `scan_dispositions_fail=True` makes that
+        answer carry an error the scan cannot place, so the sweep reads the
+        comments over REST.
 
         `active_wd_runs` is a list of dicts each with keys ``id`` (int),
         ``pr`` (str), ``sha`` (str) and ``status`` (``queued`` or
@@ -492,6 +574,16 @@ class Runner:
                 }
             )
         )
+        reads = self.fixtures / "scan_reads.json"
+        if scan_reads:
+            answer = {}
+            if scan_newest_comment_at is not None:
+                answer["newest_comment_at"] = scan_newest_comment_at
+            if scan_dispositions_fail:
+                answer["dispositions"] = "__fail__"
+            reads.write_text(json.dumps(answer))
+        else:
+            reads.unlink(missing_ok=True)
         fails = self.fixtures / "status_read_fails"
         if status_read_fails:
             fails.write_text("")

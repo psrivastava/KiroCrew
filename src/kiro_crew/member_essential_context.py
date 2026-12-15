@@ -20,9 +20,9 @@ from kiro_crew.agent_discovery import (
     project_agent_files,
 )
 from kiro_crew.agent_sdk.drivers import acp as acp_driver
-from kiro_crew.config import KiroCrewConfig, config_dir
+from kiro_crew.config import KiroCrewConfig, config_dir, load_memo
 from kiro_crew.config.loader import workspace_dir_for
-from kiro_crew.config.paths import project_agents_dir
+from kiro_crew.config.paths import project_agents_dir, spec_dir_for
 from kiro_crew.file_uri import file_uri_path_text, is_windows_drive_uri
 from kiro_crew.frontmatter import STEERING_LOADER, split_frontmatter
 from kiro_crew.hooks import FileTooLargeError, safe_read_file_bytes_nolink, validate_file_path
@@ -32,7 +32,7 @@ from kiro_crew.validation import is_registered_agent_name
 
 logger = logging.getLogger(__name__)
 
-ESSENTIAL_MAX_CHARS = 64_000
+ESSENTIAL_MAX_CHARS = 65_000
 _MAX_SOURCE_BYTES = ESSENTIAL_MAX_CHARS * 4
 #: Source label of the in-band notice that names guides left out of the envelope.
 ESSENTIAL_OMISSION_SOURCE = "essential-context#omitted"
@@ -113,6 +113,28 @@ def _declared_document_count(resources: list[ResourceDeclaration]) -> int:
     documents.
     """
     return sum(1 for r in resources if isinstance(r, str) and r.startswith("file://"))
+
+
+def _resources_by_scheme(resources: object) -> dict[str, int]:
+    """How many resources a spec declares, counted by URI scheme.
+
+    The context-settings document is core, so it describes the declarations
+    instead of carrying them: hundreds of ``skill://`` paths would fill the
+    essentials envelope on their own, while the skills reach the agent through
+    the skill index and ``file://`` guides are essential documents of their own.
+    Only the schemes this reader knows are named, so the document stays bounded
+    whatever a spec spells: object-form declarations count as ``object`` and
+    every other string as ``other``.
+    """
+    counts: dict[str, int] = {}
+    for entry in resources if isinstance(resources, list) else ():
+        if isinstance(entry, str):
+            scheme = entry.partition("://")[0]
+            key = scheme if scheme in ("file", "skill") else "other"
+        else:
+            key = "object"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 class _ManagedEssentialSourceError(MemberEssentialContextError):
@@ -207,7 +229,7 @@ def _managed_root_table(*, refuse_unverifiable: bool = False) -> _RootTable:
     With *refuse_unverifiable*, a root the path screen cannot admit raises
     :class:`_ManagedEssentialSourceError` instead of keeping its lexical spelling.
     """
-    cfg = KiroCrewConfig.load()
+    cfg = load_memo.memoized("context.config", KiroCrewConfig.load, lambda c: c)
     roots = [config_dir(), Path.home() / ".kiro/crew", Path.home() / ".kirocrew"]
     workspaces = [config_dir() / "workspace"]
     workspaces.extend(workspace_dir_for(name) for name in cfg.workspaces)
@@ -322,7 +344,7 @@ def member_context_identity(member: str, *, member_is_id: bool = True) -> tuple[
         return "", ""
     from kiro_crew.execution_context import member_config_for_id
 
-    cfg = KiroCrewConfig.load()
+    cfg = load_memo.memoized("context.config", KiroCrewConfig.load, lambda c: c)
     member_id = member
     if not member_is_id:
         configured = cfg.agents.get(member)
@@ -1109,6 +1131,29 @@ def member_inherits_default_resources(project: str | None) -> bool:
     return acp_driver.inherits_default_resources(_admitted_project_root(project))
 
 
+def _crew_writes_spec(template: str, spec_path: Path) -> bool:
+    """Whether *spec_path* is the file Kiro Crew's installer writes for its own agent *template*.
+
+    The installer rewrites that file from the shipped text on every rebuild, so its
+    prompt (a conductor's charter, for one) is Crew's and the user cannot trim it.
+    A project override, a fork or any other file that declares the name is not that
+    file. Ownership is the installer's own rule (:func:`agent.fork_origin_is_owned`,
+    given no fork lineage), so a user's copy at a stem that was once user-creatable
+    does not count. The folder is compared by file identity too, as
+    :func:`agent.is_installed_agents_dir` does: the home folder as the project reads
+    that file by its resolved path, a second spelling when the home folder is a link.
+    """
+    if spec_path.name != f"{template}.json":
+        return False
+    owned = spec_dir_for(template, agent_mod.kiro_agents_dir_path())
+    try:
+        if spec_path.parent != owned and not os.path.samefile(spec_path.parent, owned):
+            return False
+    except OSError:
+        return False
+    return agent_mod.fork_origin_is_owned(template, {})
+
+
 @_managed_roots_scope()
 def documents_for_member(
     template: str,
@@ -1120,9 +1165,12 @@ def documents_for_member(
     context_settings: bool = False,
     trigger_text: str = "",
     inherits_default_resources: bool = True,
+    harness_reads_agents_md: bool = False,
     core_sources_out: set[str] | None = None,
+    generated_sources_out: set[str] | None = None,
     template_dir: str | None = None,
     drive_uri_resources: bool = True,
+    project_soul: bool = True,
 ) -> list[tuple[str, str]]:
     """Read actual project instructions and the owner's declared template sources.
 
@@ -1135,6 +1183,11 @@ def documents_for_member(
     steering, ``AGENTS.md``). It defaults to inheriting because only a session
     kiro-cli serves can opt out, and only that caller knows which harness it has.
 
+    *harness_reads_agents_md* is that caller's verdict that the harness reads
+    ``<project>/AGENTS.md`` itself
+    (:func:`kiro_crew.context_assembly.agent_spec.harness_reads_agents_md`); the
+    file is then left out, as the steering load leaves it out.
+
     *core_sources_out*, when given, receives the source label of every returned
     document that belongs to the member's CORE -- the persona prompt, ``SOUL.md``,
     the template context settings and any guide-not-loaded note -- so a caller
@@ -1143,6 +1196,11 @@ def documents_for_member(
     conditional-guide index, ``AGENTS.md`` and the declared ``file://``
     resources) is a guide the caller may drop whole.
 
+    *generated_sources_out*, when given, receives the label of the persona
+    prompt when it is the inline prompt of the spec Kiro Crew writes for one of
+    its own agents (:func:`_crew_writes_spec`), so the caller can carry that
+    prompt on top of the budget the user's own sources share.
+
     *template_dir*, used only when *project* is ``None``, is searched for the
     template under its ``.kiro/agents`` (and anchors that template's relative
     prompt). No guide, steering or resource is read from it.
@@ -1150,6 +1208,10 @@ def documents_for_member(
     *drive_uri_resources* ``False`` leaves out every resource declared in the
     Windows ``file:///C:/...`` spelling (:func:`is_windows_drive_uri`), which
     kiro-cli does not load.
+
+    *project_soul* ``False`` leaves out the project's ``SOUL.md``: the member has a
+    Soul of its own (:func:`kiro_crew.members.read_member_soul`), which the member
+    section carries instead, so two Bots in one folder do not share a Soul.
     """
     documents: list[tuple[str, str]] = []
     seen: set[Path] = set()
@@ -1377,7 +1439,9 @@ def documents_for_member(
     if project_root is not None and include_project and not native_only:
         # SOUL.md is Crew's own member file, not a kiro-cli default resource, so
         # the opt-out leaves it in place.
-        for name in ("AGENTS.md", "SOUL.md") if inherits else ("SOUL.md",):
+        with_agents_md = inherits and not harness_reads_agents_md
+        names = ("AGENTS.md",) if with_agents_md else ()
+        for name in names + (("SOUL.md",) if project_soul else ()):
             path = project_root / name
             if path.exists() or path.is_symlink():
                 body = _read_implicit_guide(path, project_root)
@@ -1446,6 +1510,8 @@ def documents_for_member(
             _make_room(spec_path, refuse=False)
             documents.append((f"{spec_path}#prompt", prompt))
             _mark_core(documents[-1][0])
+            if generated_sources_out is not None and _crew_writes_spec(template, spec_path):
+                generated_sources_out.add(documents[-1][0])
     if context_settings and not native_only:
         import json
 
@@ -1456,7 +1522,7 @@ def documents_for_member(
                 "Template context settings (descriptive, not authorization):\n"
                 + json.dumps(
                     {
-                        key: spec[key]
+                        key: (_resources_by_scheme(spec[key]) if key == "resources" else spec[key])
                         for key in (
                             "name",
                             "description",
@@ -1696,6 +1762,7 @@ def _declared_files_fit(definition: dict, cwd: str) -> bool:
         return False
 
 
+@_managed_roots_scope()
 def projected_launch_paths(definition: dict, cwd: str) -> list[str]:
     """Paths of the markdown documents the definition's ``file://`` resources match.
 
@@ -1713,6 +1780,7 @@ def projected_launch_paths(definition: dict, cwd: str) -> list[str]:
     return list(dict.fromkeys(paths))
 
 
+@_managed_roots_scope()
 def projected_resource_documents(definition: dict, cwd: str) -> dict[str, str]:
     """Snapshot only file resources present in the actual native wire definition.
 
@@ -1763,6 +1831,7 @@ def projected_resource_documents(definition: dict, cwd: str) -> dict[str, str]:
     return documents
 
 
+@_managed_roots_scope()
 def kiro_launch_documents(template: str, project: str | None) -> list[tuple[str, str]]:
     """Selected resources plus Kiro's implicit AGENTS/always-steering scan.
 
@@ -1790,18 +1859,53 @@ def kiro_launch_documents(template: str, project: str | None) -> list[tuple[str,
     return list(declared.items())
 
 
+@_managed_roots_scope()
 def global_always_steering_documents() -> dict[str, str]:
     """The operator's global ``~/.kiro/steering`` always-included documents.
 
     The engine loads this tree itself, so a member snapshot blanks these bodies.
     """
-    # A link here is left out, as in the snapshot: kiro-cli follows it natively.
+    return _always_steering_documents(Path.home())
+
+
+@_managed_roots_scope()
+def workspace_native_documents(cwd: str) -> dict[str, str]:
+    """The workspace guides the KAS engine loads itself from a session's *cwd*.
+
+    Its ``AGENTS.md`` and the always-included documents of its ``.kiro/steering``
+    tree, keyed the way the member snapshot keys them, so the snapshot blanks these
+    bodies instead of sending them beside the engine's own copy. KAS has no switch
+    for this load (``kas_steering.inheritance_off_notice``), so neither does this
+    record. A guide the snapshot would name as not loaded is not recorded: the
+    snapshot sends that note, not a body.
+    """
+    documents: dict[str, str] = {}
+    try:
+        root = _admitted_project_root(cwd)
+        if root is None:
+            return documents
+        agents = root / "AGENTS.md"
+        if agents.exists() or agents.is_symlink():
+            body = _read_implicit_guide(agents, root)
+            if body is not None:
+                documents[str(agents)] = body
+        documents.update(_always_steering_documents(root))
+    except MemberEssentialContextError as exc:
+        # A cwd the snapshot would refuse too: nothing to blank, and a record
+        # that cannot be taken must not stop the session.
+        logger.warning("Workspace guides of %s not recorded: %s", cwd, exc)
+    return documents
+
+
+def _always_steering_documents(root: Path) -> dict[str, str]:
+    """The always-included documents of *root*'s ``.kiro/steering`` tree."""
+    # A link here is left out, as in the snapshot: the engine follows it natively.
     # Steering past the document cap is left out too, as in the snapshot: only the
     # always-included files kept here count against it.
     documents: dict[str, str] = {}
-    for path in _matches(Path.home(), ".kiro/steering/**/*.md", linked=[], over_cap=[]):
+    for path in _matches(root, ".kiro/steering/**/*.md", linked=[], over_cap=[]):
         try:
-            body = _read(path, Path.home())
+            body = _read(path, root)
         except _UnreadableEssentialSourceError as exc:
             logger.warning("Steering %s not loaded: %s", path, exc)
             continue
@@ -1816,8 +1920,15 @@ def global_always_steering_documents() -> dict[str, str]:
     return documents
 
 
-def render_essentials(documents: list[tuple[str, str]], *, identity: str) -> str:
-    """Reserve complete source text or refuse; never silently cut an essential."""
+def render_essentials(
+    documents: list[tuple[str, str]], *, identity: str, allowance: int = 0
+) -> str:
+    """Reserve complete source text or refuse; never silently cut an essential.
+
+    *allowance* is the length of the prompts Kiro Crew wrote for its own agents
+    (``generated_sources_out`` of :func:`documents_for_member`), carried on top of
+    ``ESSENTIAL_MAX_CHARS``.
+    """
     from kiro_crew.context import _neutralize_structural_markers, _scrub_member_payload
 
     parts = [
@@ -1837,11 +1948,12 @@ def render_essentials(documents: list[tuple[str, str]], *, identity: str) -> str
         )
     parts.append("[END V2 ESSENTIAL CONTEXT]\n\n")
     result = "".join(parts)
-    if len(result) > ESSENTIAL_MAX_CHARS:
+    cap = ESSENTIAL_MAX_CHARS + allowance
+    if len(result) > cap:
         largest = sorted(documents, key=lambda item: len(item[1]), reverse=True)[:3]
         names = ", ".join(f"{source} ({len(body)} characters)" for source, body in largest)
         raise MemberEssentialContextError(
-            f"V2 essential context exceeds {ESSENTIAL_MAX_CHARS} characters; "
+            f"V2 essential context exceeds {cap} characters; "
             f"largest sources: {names}. Shorten these sources before continuing."
         )
     return result

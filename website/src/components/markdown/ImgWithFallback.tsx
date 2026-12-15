@@ -9,7 +9,7 @@ import { mediaKindOf } from '../../utils/mediaExts'
 import { WINDOWS_ABS_PATH_RE, decodeLocalPath } from '../../utils/urlTransform'
 import { i18nT } from '../../i18n/t'
 import ErrorNotice from '../ErrorNotice'
-import { BasePathCtx, CompactImagesCtx, ImageVersionCtx, MdBlockStartCtx, MdSourceCtx } from './contexts'
+import { BasePathCtx, CompactImagesCtx, ImageVersionCtx, MdBlockStartCtx, MdSourceCtx, QuotedContentCtx } from './contexts'
 import { useTitleCuedCopy } from './copyFeedback'
 import { basenameOf } from './pathReferences'
 import {
@@ -102,7 +102,7 @@ function onImageClick(e: React.MouseEvent<HTMLImageElement>, src: string | undef
 function BrokenImage({ path, alt, probeUrl, media }: { path: string; alt?: string; probeUrl?: string; media?: 'video' | 'audio' }) {
   // Names the path's tail, as the path chip does, so the reader knows WHICH
   // image's path failed to copy (#14294).
-  const { copied, press, failureBubble } = useTitleCuedCopy(path, i18nT('components.markdownRenderer.couldnt_copy_the_image_path_label', { label: basenameOf(path.replace(/[\\/]+$/, '')) || path }))
+  const { copied, press, failureBubble } = useTitleCuedCopy(path, () => i18nT('components.markdownRenderer.couldnt_copy_the_image_path_label', { label: basenameOf(path.replace(/[\\/]+$/, '')) || path }))
   const [confirmedGone, setConfirmedGone] = useState(false)
   useEffect(() => {
     // The verdict belongs to THIS probeUrl. A reused instance handed a different
@@ -164,7 +164,7 @@ function BrokenImage({ path, alt, probeUrl, media }: { path: string; alt?: strin
           : <Copy size={12} aria-hidden="true" className="shrink-0 opacity-70" />}
       </span>
       {/* No hand-off: this fallback renders in every MarkdownRenderer host,
-          including the meeting note's Preview (NoteSidebar), where the note
+          including the Meetings app's note Preview, where the note
           draft lives only in the view the hand-off would unmount, and which
           withholds the hand-off on its own notice for that reason. A shared
           renderer cannot tell which host holds a draft, so it never offers
@@ -340,7 +340,7 @@ function LocalMedia({ kind, src, label, title, compact, onError }: {
             aria-label={label}
             title={title}
             onError={onError}
-            className={compact ? 'ms-auto block w-[240px] max-w-full' : 'block w-full max-w-md'}
+            className={compact ? 'ms-auto block w-[240px] max-w-full' : 'block w-[28rem] max-w-full'}
           />
         )}
     </span>
@@ -398,6 +398,7 @@ export function ImgWithFallback({
   // Present only where the host collects box comments on images (the file
   // viewer); everywhere else the image renders with no overlay.
   const commentHost = useContext(ImageCommentCtx)
+  const quoted = useContext(QuotedContentCtx)
   const commentImgRef = useRef<HTMLImageElement | null>(null)
   // Tell the host where this image sits, loaded or not, so it can count every
   // use of the same file (an offscreen lazy image included) when a saved box
@@ -411,6 +412,8 @@ export function ImgWithFallback({
   const srcColumn = node?.position?.start?.column
   useEffect(() => (registerImage && src ? registerImage(src, srcLine, srcColumn) : undefined), [registerImage, src, srcLine, srcColumn])
   if (!src) return null
+  // A quoted copy never requests the image: its alt text stands in (QuotedContentCtx).
+  if (quoted) return alt ? <span>{alt}</span> : null
   // A Windows drive/UNC path (`C:/…` — urlTransform passes it through for
   // image src) is as local as a POSIX `/…` path and must route to
   // /api/file-raw the same way; it must NOT take the basePath-relative branch

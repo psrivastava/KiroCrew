@@ -56,6 +56,7 @@ DNS rebinding, unauthenticated remote access, and the rest) is in
 | Agent output ↔ any human or external service | nothing | all agent-derived text | `redact_credentials` / `redact_exfiltration_urls` / `StreamRedactor` |
 | Browser ↔ dashboard | authenticated session | any other origin or host | token auth, CSRF Origin check, Host allowlist |
 | Slack workspace ↔ gateway | owner, plus `slack.shared_access` users when the owner turns it on (off by default; they act as the owner) | every other Slack sender | owner lock, `is_allowed_user` / `is_shared_user`, Enterprise Grid check |
+| Telegram, Teams, Webex and Discord ↔ gateway | every identity on the channel's allow-list, for their own turns, which run the operator's tools under `agent.approval_mode`; `/yolo`, tool approvals, Trust and the owner's own sessions stay with the channel's owner | every other sender | the channel's allow-list (`allowed_user_ids` / `allowed_emails`), owner check `messaging/commands.py:is_channel_owner` |
 | Remote gateway ↔ a connected computer (preview `connected_computers`) | the local user's native consent and the one folder it picked | every request the remote gateway sends | local grant store + OS fence per command (`bwrap` + seccomp on Linux; none, so unavailable, on macOS and Windows), scoped credential proof-of-possession (bearer never sent) plus nonce-bound, directional sequenced MACs on every frame after `hello` on its own connect route (exempt from the dashboard gate only while the preview is on; off, that path meets the gate and then 404s like any unserved path), and authenticated heartbeats so a relay dropping the tail cannot hold a connection open (a missed deadline interrupts, never refuses); only an authenticated `admitted` resets back-off and only an authenticated `refusal` naming an explicit end (revoked, removed, replaced, another computer) ends a grant (close codes and upgrade statuses are relay-forgeable and never read); sharing renews automatically over SSH, before or after expiry, presenting the old credential, accepted iff the device record is still active at that credential's `cgen`; Disconnect, Remove and a local Off's queued forget write the revocation on the record at once, and a dashboard logout neither accepts, revokes nor ends a connector credential (every dashboard sink refuses its audience); terminal states persist on the grant, a failed write retried while it stays stopped ([providers](../system-specs/modules/providers.md#connected-computers-handshake-and-confinement)) |
 
 The single most important structural property: **the PreToolUse gate is
@@ -189,9 +190,9 @@ described honestly for the tier it runs at:
   `is_sensitive_bash_command` deliberately matches no paths: a text matcher
   cannot hold against `python -c open(...)`, `awk`, a variable or a `cd`, and
   every spelling it did close denied ordinary commands whenever the fenced
-  spelling appeared as data. The path regexes were removed for that reason
-  (#9183), and the recovered command of a sandboxed shell is exempt from the
-  path tier (#11223). The enforcement point for a shell's `open()` is the OS
+  spelling appeared as data. The path regexes were removed for that reason,
+  and the recovered command of a sandboxed shell is exempt from the
+  path tier. The enforcement point for a shell's `open()` is the OS
   sandbox.
 - The OS sandbox's **default `standard` tier leaves `~/.aws`, `~/.ssh` and
   `~/.kube` visible** (`sandbox._STANDARD_DIRS` omits them on purpose) so the
@@ -221,12 +222,30 @@ gateway backend never gets it unless the operator names that backend in the
 same leaf (`mcp_gateway_backends`), and then only the socket the gateway was
 started with.
 
-To grant that consent, write `{"enabled": true}` to
-`<config_dir>/ssh_auth_sock_consent.json` from a terminal outside Kiro Crew;
-the next agent that starts picks it up. It applies to every agent whose
+To grant that consent, the dashboard owner presses **Allow** in Settings →
+Security → SSH agent; the owner-gated `POST /api/ssh-agent/consent` writes the
+leaf, the same one-step shape as the paid-AWS consent, and **Stop allowing SSH agent**
+is its `DELETE`. Writing `{"enabled": true}` to `<config_dir>/ssh_auth_sock_consent.json`
+from a terminal outside Kiro Crew works the same way. Either way the next agent
+that starts picks it up; sessions already running keep the environment they
+started with. It applies to every agent whose
 sandbox hides `~/.ssh`. When a spawn starts without the socket for lack of this
 consent, the gateway log carries one warning per harness that names the file and
 this remedy, and `kirocrew doctor` lists those harnesses under Sandbox.
+
+The forward hands over a path, so the socket must also be reachable inside the
+child's sandbox. A harness whose mask hides `~/.ssh` (Pi, for example) also sees
+the data home's `run/` as empty (`_CREW_CHILD_WITHHELD_LEAVES` keeps it masked
+for the gateway secret), and `strict` masks `~/.ssh` for every agent it wraps.
+`run/` is hidden only from the harnesses with that credential mask, while
+`strict` on its own hides `~/.ssh`. On Linux a socket or symlink placed under a
+directory the agent's sandbox hides is absent there, so ssh finds no agent and
+fails with `Permission denied (publickey)`. The answer is a socket outside the
+hidden directories, never exposing `run/`. The socket `ssh-agent` creates by
+default depends on the OpenSSH version: before 10.1 it is `/tmp/ssh-*/agent.*`,
+which works; from 10.1 it is under `~/.ssh/agent/`, which these masks hide, so
+start the agent on an explicit path outside them (`ssh-agent -a <path>`, for
+example under `/run/user/<uid>/`) or with `ssh-agent -T`.
 
 A Kerberos `KEYRING:persistent:` or `KEYRING:user:` ticket cache does not
 cross into the sandbox: the Linux launcher enters a new user namespace, and the
@@ -435,12 +454,12 @@ The memory recovery, record editor, and member recall/copy APIs each register
 their own output boundary. Their response fields pass through the shared
 credential redaction, inside URLs too, before reaching the dashboard or MCP caller.
 
-- `redact_credentials()` masks what the rule table decides is a credential, then
-  the few classes no table row reads yet (Telegram and Discord bot tokens, npm and
-  PyPI tokens, OpenAI `sk-proj-` keys, the `Authorization: Bearer` token) by fixed
-  pattern, then the value of a `token` URL parameter, keyed on the name. The table
+- `redact_credentials()` masks what the rule table decides is a credential; a value
+  no table row reads stays as written. The table
   (`security/redaction_structured/`) reads vendor tokens by published format
-  (checksums where published), private-key blocks, signed JWTs, a cloud secret key
+  (checksums where published; Telegram and Discord bot tokens, npm and PyPI tokens
+  and OpenAI `sk-proj-` keys among them), `Authorization: Bearer` values, the
+  value of a `token` URL parameter, private-key blocks, signed JWTs, a cloud secret key
   beside its key ID or after its label, session tokens after their label,
   passwords in URL userinfo, Basic-auth and API-key header values, session cookies,
   labelled values such as `password=`, credential-type URL parameters, webhook URL
@@ -666,10 +685,28 @@ trust and auto-approve paths.
 
 Auto-approve is time-bounded by a **single** duration shared by every ad-hoc
 surface (`agent.yolo_duration`, default `6h`, hard ceiling 24 h, or
-`until_shutdown` for an in-memory grant with no timed expiry that a restart
-clears). There are deliberately no per-surface TTLs: giving the same grant a
+`until_shutdown` for a grant with no timed expiry that lasts until the user
+stops Kiro Crew). Any other exit keeps an ad-hoc grant with its original expiry,
+from a signed record in a sandbox-masked directory, bounded by the ceiling in
+force at the restore ([security](../system-specs/modules/security.md), "Grants
+kept across an exit the user did not choose"). There are deliberately no per-surface TTLs: giving the same grant a
 different lifetime depending on which surface enabled it is unpredictable for the
 operator without buying any security.
+
+The duration is the one limit on a live grant's reach. On an owner-sent dashboard
+turn, YOLO and an owner-set "Trust all tools" answer deny-rule override cards and
+confirm-only MCP asks with no card and no count limit, except that Trust leaves
+the maintainer's held set to a person (a live YOLO answers it too,
+[2026-12-12](../decisions/2026-12-12-yolo-also-answers-the-held-override-rules.md)).
+A live YOLO also answers the override card for the chat's sub-agents and its
+background turns, while Trust leaves those cards to a person
+([2026-12-13](../decisions/2026-12-13-a-deny-rule-refusal-follows-the-mode-of-the-chat-it-came-from.md));
+a new limit beyond what the decisions name (a held rule id, held under Trust
+only, in a category they already hold, or a scope check that closes a leak to a
+caller they do not name, is within them) needs a decision entry that supersedes
+[2026-12-08](../decisions/2026-12-08-yolo-and-trust-all-answer-override-cards-and-confirm-asks.md)
+([security](../system-specs/modules/security.md), "What YOLO and Trust may not
+gain"; AUTOSDE rule `yolo-and-trust-stay-unbound`).
 
 The duration is resolved from live config at activation time, so a value saved in
 Settings applies to the next activation without a restart. A 5-minute grace
@@ -677,7 +714,10 @@ window after expiry allows renewal instead of a fresh activation.
 
 The one non-expiring grant is `agent.dangerously_skip_permissions` in
 operator-owned config: a standing instruction, deliberately config-file-only with
-no dashboard toggle, re-established and re-audited on every startup. An
+no dashboard toggle to turn it on, re-established and re-audited on every startup.
+Settings > Security's YOLO card can end it (Turn off, `POST /api/chat/yolo-off`)
+until the next start, as a Normal pick in a chat does; its Turn on starts only the
+ad-hoc grant, for the duration saved on the same card. An
 enterprise policy can deny it via the `yolo_duration` scope's `permanent` member,
 which downgrades it to the ordinary ad-hoc duration.
 
@@ -751,6 +791,32 @@ obvious fix, refusing every turn whose initiator is not the owner, needs the
 initiator on every turn path, which unattributed single-user turns do not carry
 yet; it is an open decision, not an oversight.
 
+**Session-bus masks hold the endpoints present at start (Linux).** Sandboxed
+commands cannot reach the user service manager or the session and accessibility
+buses, because their sockets are masked when the sandbox starts. A host process
+that removes the session bus socket and binds a new one at the same name makes
+the new one reachable to a sandbox started earlier (the manager's own socket sits
+in a directory masked whole, which that does not undo), and a session bus on an
+abstract socket has no name to mask. Scoping the sandbox's abstract sockets and
+signals with Landlock (kernel 6.12+) would close both; the macOS backend is not
+covered by this control.
+
+**Windows interop stays on inside the sandbox under WSL 2.** WSL 2 lets a Linux
+program start a Windows program (`explorer.exe`, `clip.exe`, `code`, any `.exe`
+under `/mnt/c`), and a Linux install of Kiro Crew inside WSL 2 does not turn
+that off in any `agent.sandbox` tier: the launcher's env scrub keeps
+`WSL_INTEROP` and `WSL_DISTRO_NAME`, and it neither masks `/run/WSL` nor touches
+the binfmt handler WSL registers for Windows binaries. A Windows program started
+from an agent shell runs as the Windows user, outside the Linux sandbox, so the
+sandbox's hidden and read-only paths do not bind it. This is untested on a WSL 2
+host: what has been checked is that the launcher leaves those variables and
+`/run/WSL` in place. Removing interop in the sandbox would also take Windows
+programs, a Windows Git credential manager included, away from every agent in a
+WSL install, so it is an open decision, not an oversight. Until then an operator
+turns interop off for the whole distro, as
+[Windows interop in the WSL install](../guides/windows-install.md#windows-interop-in-the-wsl-install)
+describes.
+
 **No audit dashboard.** SEL events are queryable over the API
 (`/api/sel/events`, `/api/sel/verify`) but there is no UI to browse, filter or
 alert on them, so tamper detection and anomaly spotting are manual.
@@ -786,10 +852,8 @@ not thread, semantics). macOS and Linux hosts without delegation have no hard
 per-subtree process/memory ceiling; they retain the file-descriptor cap and
 post-failure reapers. See [`resource-protection.md`](resource-protection.md).
 
-**Launcher self-poisoning by the same user is accepted, not defended (CWE-345;
-tracked as CWE-778 by
-[#371](https://github.com/kirodotdev/KiroCrew/pull/371) /
-[#417](https://github.com/kirodotdev/KiroCrew/issues/417)).** The resolved
+**Launcher self-poisoning by the same user is accepted, not defended (CWE-345,
+also classed as CWE-778).** The resolved
 `kiro-cli` launcher is executed in place with no signature, hash, ownership or
 install-source check — the only gate is `platform_compat.is_executable_file`
 (`kiro_cli.py`) — so an agent running as the invoking user can overwrite its own
@@ -818,6 +882,23 @@ install-layout decision, and any such gate must default **off** — the
 (`github_runner.py:validate_provider_executable`) records that requiring a
 root-owned copy made every stock package-manager install fail.
 
+**A monitor's provider CLI is chosen by the same-user rule by default (CWE-345).**
+The pull request and workflow-run monitors run `gh`, `glab` or `az` unattended
+with the owner's provider sign-in, and for GitLab and Azure DevOps with a token
+the agent's sandbox cannot read. By default they accept a binary the gateway user owns
+(`monitoring.provider_cli.monitors_require_system_cli` off), so a same-user write to
+that binary, the agent's included because the sandbox leaves the home writable
+outside the credential homes, has the next probe run it with those credentials.
+**Status: ACCEPTED** by the owner
+([decision](../decisions/2026-12-03-pull-request-monitors-run-a-user-owned-gh-glab-or-az-by-default.md)), for the reason the launcher above is: a
+root-owned-only rule refuses every user-owned install, including a no-sudo package
+manager's link, with no recovery for the user. What stays refused in both modes:
+a binary another unprivileged account owns, anything world-writable, anything
+inside the agent's project or workspace tree, and a root gateway. The owner's
+config key `monitoring.require_system_cli` and `KIROCREW_PROVIDER_BIN_STRICT=1`
+restore the protected root-owned rule.
+
+<!-- docs-lint: wrong-on-purpose installSsrfGuard -->
 **Cross-origin subresource DNS rebinding in the Design Critique capture browser
 is bounded, not fully closed (design track:
 [#17748](https://github.com/kirodotdev/KiroCrew/issues/17748)).** The URL-render
@@ -826,7 +907,9 @@ defends SSRF / DNS rebinding with two shipped layers: the backend vets the typed
 base host and launches with a `--host-resolver-rules=MAP <host> <vetted-ip>` pin
 (`capture-site.mjs`, from `_resolve_vetted` in the backend), and
 `installSsrfGuard` (`ssrf-guard.mjs`) re-resolves every request host and aborts
-internal / private / loopback / CGNAT / metadata addresses. These close the base
+internal / private / loopback / CGNAT / metadata addresses. Both scripts ship in the
+[Design Critique app's repository](https://github.com/KiroCrewCaptain/kirocrew-app-design-critique).
+These close the base
 host and all same-host subresources. The residual is a **cross-origin
 subresource** loaded from a host other than the pinned base: the guard resolves
 the host as public and hands the request on with `route.continue()`, after which
@@ -839,8 +922,7 @@ fonts and images from the rendered screenshot. A WebSocket to a host other than
 the pinned base has the same window: the guard's `routeWebSocket` handler checks
 the host once and then calls `ws.connectToServer()`, which also takes no
 address, so the browser resolves the name again to connect
-([#9004](https://github.com/kirodotdev/KiroCrew/issues/9004) accepted it as the
-same class). **Status: ACCEPTED, bounded.**
+(accepted as the same class). **Status: ACCEPTED, bounded.**
 Reaching it requires an attacker to control both a critiqued page and a rebinding
 DNS name; the base-host and same-host vectors are already closed. The complete
 fix is below-the-browser egress filtering independent of Chromium's resolver — a
@@ -849,24 +931,42 @@ network egress control by default*, above, scoped to the capture browser), or a
 userland forward proxy that validates the socket after connect. Choosing the
 mechanism is a per-platform infrastructure decision (macOS vs Linux vs CI, the
 privilege model, and fail-open vs fail-closed when the layer is unavailable), so
-it is tracked as a design item on #17748 rather than shipped here.
+it is tracked as a design item on #17748 rather than shipped here. The design's
+scope covers the socket that `ws.connectToServer()` opens as well as HTTP
+subresources, so a filter that hooks only the HTTP route layer does not meet it.
+Windows capture hosts run the same handler (`app.json` declares Windows;
+`render.mjs` looks for Chrome or Edge there), and the network namespace has no
+Windows equivalent. The proposed Windows default is the userland forward proxy,
+which needs no administrator rights; a Windows Filtering Platform rule scoped to
+the capture browser is the alternative. Where no filter is available a Windows
+capture must refuse with an error naming the missing filter, never capture
+unfiltered ([#38548](https://github.com/kirodotdev/KiroCrew/issues/38548)).
 
-**A sandboxed command's detached descendants are not bound to its lifetime
-([#5883](https://github.com/kirodotdev/KiroCrew/issues/5883)).** The Linux
+**A sandboxed command's detached descendants are not bound to its lifetime.** The Linux
 launcher unshares only the user and mount namespaces. It deliberately adds no
 PID namespace: an earlier PID-namespace version broke session identity, which is
 keyed on host pids, and seccomp denies the host-wide `kill(-1)` broadcast
 instead. A process that detaches from a sandboxed command, such as a build
-daemon (the Gradle or Kotlin daemon, `mvnd`, the Bazel server), keeps running
+daemon (the Gradle or Kotlin daemon, `mvnd`, the Bazel server) or a terminal
+multiplexer server (`tmux`, GNU `screen`), keeps running
 after the command and can outlive its agent runtime's teardown, under the
 confinement it was spawned with (on Linux, inside the sandbox's mount
 namespace). A later `agent.sandbox` change does not re-confine it. On Linux
 with systemd, the agent-scope reaper keeps an intentional detached server left
 after its agent runtime exits
 ([session.md § Reaping abandoned agent scopes](../system-specs/modules/session.md#reaping-abandoned-agent-scopes)).
-A later build that connects to it runs under that confinement, not its own.
+A later build that connects to it, or a window or command that a later `tmux`
+or `screen` call opens in it, runs under that confinement, not its own.
 Only Gradle has a guard, on Linux: the launcher adds
 `-Dorg.gradle.daemon=false` to `GRADLE_OPTS`. No other tool has one and the
 macOS path has none, because each guard covers one tool and the class is
-open-ended. Stopping the daemon (`gradle --stop`, `mvnd --stop`,
-`bazel shutdown`) ends it. **Status: ACCEPTED.**
+open-ended. Stopping the daemon from outside the sandbox (`gradle --stop`,
+`mvnd --stop`, `bazel shutdown`, `tmux -L <socket-name> kill-server`,
+`screen -S <session> -X quit`) ends it, with no reboot. To find a multiplexer
+server, `tmux -L <socket-name> display -p '#{pid}'` prints a tmux server's pid
+(the socket names are the files in tmux's socket directory, `/tmp/tmux-<uid>/`
+by default) and `screen -ls` lists screen's sessions. On Linux with systemd,
+the `kept scopes:` row of `kirocrew doctor` names each runtime scope the reaper
+keeps, with the `systemctl --user stop <unit>` command that ends everything
+left in it ([cli.md](../system-specs/modules/cli.md) doctor item 24).
+**Status: ACCEPTED.**

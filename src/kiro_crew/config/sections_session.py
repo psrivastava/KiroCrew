@@ -26,15 +26,26 @@ from kiro_crew.config.sections_defaults import (
 # hand; it only bounds a hand-edited or hostile value.
 STAR_ORDER_MAX = 10_000
 
-# How many worker sessions one Bot may have open at once (``max_workers``). The
+# How many sessions that run as one Bot may be open at once (``max_workers``): its
+# workers and every session a session-control verb opened as the Bot, at any depth
+# (``bot_worker_cap``); sub-agent runs are not counted. The
 # owner sets it on the Bot's settings page; no Bot tool writes it. 0, the
 # default, sets no limit of the Bot's own: the bound on parallel work comes from
 # the host's resources unless the owner chooses a number
 # (rfc-work-ledger-concurrency-cap.md section 7). The ceiling is the work
 # ledger's own open bound (``work_ledger_records.MAX_ITEMS_PER_CONDUCTOR``).
+# While the Bot's ``worker_conducts`` switch is on, 0 is read as
+# ``BOT_MAX_WORKERS_CONDUCTING`` (``mate_worker_conducts.effective_worker_cap_refusal``),
+# so a tree of conducting workers is bounded even when the owner chose no number.
 BOT_MAX_WORKERS_DEFAULT = 0
 BOT_MAX_WORKERS_MIN = 0
 BOT_MAX_WORKERS_MAX = 32
+BOT_MAX_WORKERS_CONDUCTING = 4
+
+# ``session.claude_prompt_cache_ttl``: the two prompt-cache TTLs Claude Code takes
+# for its main conversation, and ``auto``, which leaves the choice to it.
+CLAUDE_PROMPT_CACHE_TTL_AUTO = "auto"
+CLAUDE_PROMPT_CACHE_TTL_CHOICES = ("1h", "5m", CLAUDE_PROMPT_CACHE_TTL_AUTO)
 
 
 def _archive_retention_days(session_data: dict) -> int:
@@ -61,6 +72,17 @@ class SessionConfig:
     timeout_secs: int = field(
         default=DEFAULT_SESSION_TIMEOUT,
         metadata=_meta("Session Timeout", "Idle session timeout in seconds."),
+    )
+    automated_idle_timeout_secs: int = field(
+        default=0,
+        metadata=_meta(
+            "Idle Timeout After an Automated Turn",
+            "Idle timeout in seconds for a session whose last turn no person sent, such as "
+            "a scheduled job, a loop wake, a sub-agent completion or an app waking a chat. "
+            "Your next message puts the session back on the Session Timeout. Used only when "
+            "shorter than the Session Timeout, and not while that is 0. 0 (the default) "
+            "turns it off. Read at every idle sweep, so a change needs no restart.",
+        ),
     )
     idle_exempt_keys: list[str] = field(
         default_factory=list,
@@ -118,8 +140,8 @@ class SessionConfig:
         default=True,
         metadata=_meta(
             "Conductor Context Cap",
-            "Trim a goal conductor's chat on the KAS backend at the start of a "
-            "dashboard turn, only once its prompt cache has expired: a chat over "
+            "Trim a goal conductor's or a Bot's own chat on the KAS backend at the "
+            "start of a dashboard turn, only once its prompt cache has expired: a chat over "
             "200K tokens whose previous turn ended 5 minutes or more ago starts that "
             "turn on a new session seeded with its session-ledger snapshot, a list "
             "of its tool results and the newest messages as text. A chat whose cache "
@@ -132,7 +154,7 @@ class SessionConfig:
         default=False,
         metadata=_meta(
             "Worker Context Cap",
-            "Trim a dispatched worker's chat (kirocrew-worker) on the KAS backend the "
+            "Trim a dispatched worker's or a Bot's worker's chat on the KAS backend the "
             "same way as the Conductor Context Cap, over 300K tokens and only once its "
             "prompt cache has expired (previous turn ended 5 minutes or more ago). A "
             "warm cache is never trimmed. Off by default. Read at each turn start, so "
@@ -147,10 +169,13 @@ class SessionConfig:
             "backend's prompt-cache lifetime, compact it once so your next turn "
             "re-sends a summary instead of the full history. It saves credits only "
             "on large chats you come back to: each idle compaction is an extra "
-            "model call that costs credits even if you never return, if you return "
+            "model call that can cost about as much as one or two replies in that "
+            "chat, even if you never return, if you return "
             "just after it starts you wait for it to finish, up to the compaction "
             "wait limit plus about 20 seconds (5 minutes by default), "
-            "and the summary loses detail from earlier in the conversation. Only "
+            "and the summary loses detail from earlier in the conversation. The "
+            "dashboard shows the cost of a reply below it when that cost is known. "
+            "Only "
             "chats whose context is at least Idle Compaction Minimum Context full "
             "are compacted. Backends with an unknown cache lifetime are skipped.",
         ),
@@ -162,6 +187,23 @@ class SessionConfig:
             "Context usage percentage below which an idle chat is left alone. "
             "Below about 40% a compaction costs more than re-sending the history "
             "it replaces, so values below 40 are raised to 40 (40-90).",
+        ),
+    )
+    claude_prompt_cache_ttl: str = field(
+        default="1h",
+        metadata=_meta(
+            "Claude Chat Prompt Cache",
+            "How long the Claude Code backend keeps a dashboard chat's prompt "
+            "cached between turns. 1h (the default) keeps it through idle breaks "
+            "up to an hour, so a reply after a pause re-reads the history at the "
+            "cached rate; each cache write costs 2x the input price instead of "
+            "1.25x. 5m is cheaper for chats you answer within five minutes. auto "
+            "leaves the choice to Claude Code (one hour on a subscription within "
+            "plan usage, else five minutes). Scheduled jobs and other non-chat "
+            "sessions are left to Claude Code. A CLAUDE_CODE_PROMPT_CACHE_TTL "
+            "already in the environment, or a promptCacheTtl in a Claude Code "
+            "settings file, wins. Applies to chats started after the change.",
+            enum=list(CLAUDE_PROMPT_CACHE_TTL_CHOICES),
         ),
     )
     compact_wait_secs: float = field(
@@ -265,13 +307,16 @@ class SessionConfig:
         default=False,
         metadata=_meta(
             "Session Search by Meaning",
-            "Build a chunk store of session text in the background so session "
-            "search can later find a conversation by describing it. Off by "
-            "default. While on, the session index worker cuts each quiet session "
-            "into chunks with the embedding model's tokenizer, and the gateway embeds "
-            "them with the local embedding model at background priority (nothing is "
-            "embedded with the ollama_http provider); incognito and temporary "
-            "sessions are never read. Search does not read the store.",
+            "Let session search find a conversation by describing it, as well as "
+            "by its words. Off by default. While on, the session index worker cuts "
+            "each quiet session into chunks with the embedding model's tokenizer, "
+            "and the gateway embeds them with the local embedding model at "
+            "background priority. A search then also ranks sessions by meaning and "
+            "labels those rows; a long query that occurs whole in the best text "
+            "match keeps that session first. Nothing is embedded, and search stays "
+            "text only, with the ollama_http provider; incognito and temporary "
+            "sessions are never read. Read at each search, so a change needs no "
+            "restart.",
         ),
     )
     watchdog_rss_max_mb: int = field(
@@ -280,8 +325,8 @@ class SessionConfig:
             "Watchdog RSS Limit (MiB)",
             "Recycle a session when its process tree resident memory exceeds "
             "this many MiB (default 4096). 0 disables; the internal background "
-            "runtime recycles at 1536 MiB, or at this value when it is lower. Busy sessions (turn in "
-            "flight) are never recycled. A process above the limit when the watchdog "
+            "runtime recycles once it grows past 1536 MiB, or past this value when it is lower. "
+            "Busy sessions (turn in flight) are never recycled. A process above the limit when the watchdog "
             "takes its size, at its second reading of it, is left running and recycled "
             "only once it doubles: so with many MCP servers or a long first turn. Not so "
             "for a process read under the limit more than about twelve minutes before, or for a "
@@ -412,12 +457,17 @@ class KiroCrewAgentConfig:
         default=BOT_MAX_WORKERS_DEFAULT,
         metadata=_meta(
             "Workers at once",
-            "How many of this Bot's own worker sessions (on its worker template) "
-            "may be open at once. A session_create, session_revive or "
-            "session_fork past it is refused with bot_worker_cap_reached until "
-            "one of them is closed. Set by the owner on the Bot's settings page; "
-            "the Bot cannot change it. 0 (the default) sets no limit; otherwise "
-            "1 to 32.",
+            "How many sessions that run as this Bot may be open at once: its "
+            "worker sessions and the sessions they open, on any template or as "
+            "the Bot, at any depth (not the Bot's own chat, a person's chats or "
+            "sub-agent runs). A session_create, session_revive or session_fork "
+            "past it is refused with bot_worker_cap_reached until enough of them "
+            "are closed: one at the limit, more when more are already open than it "
+            "allows (the refusal says how many). Set by the owner on the Bot's "
+            "settings page; "
+            "the Bot cannot change it. 0 (the default) sets no limit while Workers "
+            "can conduct is off; while it is on, 0 means at most 4. Otherwise 1 "
+            "to 32, used as set.",
         ),
     )
     acp_backend: str = field(
@@ -431,15 +481,19 @@ class KiroCrewAgentConfig:
             "The model and worker_model pins are judged against this harness.",
         ),
     )
-    dynamic_capabilities: bool = field(
+    worker_conducts: bool = field(
         default=False,
         metadata=_meta(
-            "Dynamic capabilities",
-            "Preview, per Bot: this Bot can find "
-            "new skills or tools for its worker and ask for them on a card in its "
-            "chat. Off (the default): only you add them, in this Bot's "
-            "advanced settings, and it tells you when its worker lacks one. "
-            "Read per request, so a change reaches the Bot's next session.",
+            "Workers can conduct",
+            "Off (the default): a worker this Bot opens does its task itself. On: "
+            "each worker the Bot's own thread opens can split its task into tracked "
+            "work-ledger items, open further workers of this Bot for them, follow "
+            "them and check their results. Those workers keep the Bot's identity, "
+            "memory, permissions and limits and count toward Workers at once. While "
+            "this is on and Workers at once is 0, at most 4 of the Bot's workers are "
+            "open at once. Set by the owner; the Bot cannot change it. A change "
+            "reaches each worker at its next start: saving it reloads the Bot's "
+            "workers, an idle one at once and a busy one when its turn ends.",
         ),
     )
     approval_mode: str = field(
@@ -515,6 +569,31 @@ class KiroCrewAgentConfig:
             "every card did before. A card-sent turn is tagged '[Dashboard "
             "card]', is never an approval, and is refused while the thread has an "
             "open approval or question.",
+        ),
+    )
+    # Off by default: the sessions this Bot's thread opens are listed in its side
+    # panel only. On lists them in the person's own session list too
+    # (``crew_mode.list_view`` and the dashboard's ``crewModeView``). While
+    # ``dashboard.show_bot_sessions_in_list`` is on, every Bot's are listed and this
+    # switch does not apply.
+    show_sessions_in_list: bool = field(
+        default=False,
+        metadata=_meta(
+            "Show this bot's sessions in Sessions",
+            "Sessions this bot opens for its work also show on the Sessions page, "
+            "in its folder. While Show every bot's sessions in Sessions is on in "
+            "Settings, every bot's show there, whatever this says.",
+        ),
+    )
+    starters: list[str] = field(
+        default_factory=list,
+        metadata=_meta(
+            "Conversation starters",
+            "Up to four short prompts shown as buttons on this Bot's empty chat; a "
+            "press sends the prompt as the person's first message. Each is one line of "
+            "at most 120 characters. A value that is too long, repeated or not text is "
+            "left out with a warning, and the rest are kept; a credential-shaped one is "
+            "left out of a save and never shown. Empty by default, which shows nothing.",
         ),
     )
     # Per-agent watchdog window overrides. The global ``watchdog.tool_stall_*``
@@ -723,17 +802,6 @@ class SessionEnvironmentsConfig:
             "credential is stored.",
         ),
     )
-    kiro_cloud_profiles: list[dict[str, Any]] = field(
-        default_factory=list,
-        metadata=_meta(
-            "Kiro Cloud Sessions Profiles",
-            "Named Kiro Cloud Sessions profiles (at most 20), each {id, name, "
-            "repositories}. The session runs in a Kiro Cloud Sessions sandbox through "
-            "Kiro Agent, without Kiro Crew's tools, MCP servers or governance gate; the "
-            "gateway's Kiro sign-in authenticates.",
-        ),
-    )
-
     default_profile: str = field(
         default="",
         metadata=_meta(
@@ -762,7 +830,6 @@ class SessionEnvironmentsConfig:
         from kiro_crew.config.session_environments import (
             load_boxd_profiles,
             load_default_profile,
-            load_kiro_cloud_profiles,
             load_session_environments,
             load_sprites_profiles,
             load_stop_on_shutdown,
@@ -776,7 +843,6 @@ class SessionEnvironmentsConfig:
             profiles=[SessionEnvironmentProfileConfig(**p) for p in profiles],
             sprites_profiles=load_sprites_profiles(section),
             boxd_profiles=load_boxd_profiles(section),
-            kiro_cloud_profiles=load_kiro_cloud_profiles(section),
             default_profile=load_default_profile(section),
             stop_on_shutdown=load_stop_on_shutdown(section),
         )
