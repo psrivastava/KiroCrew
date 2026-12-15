@@ -348,8 +348,10 @@ parity and logo-glyph tests, and record the entry below.
   `gateway-shim-tree-kill` `ps` sandbox).
 - **Not run:** `test/test_harness_parity.py` and backend pytest (`.venv` is
   broken: Homebrew replaced Python 3.14 with 3.15, so recreate it before the
-  next sync), vitest, `mypy --platform linux`, desktop .app build, a live
-  Claude turn.
+  next sync), vitest, `mypy --platform linux`, a live Claude turn.
+- **Desktop build:** `UNIVERSAL=0 CCREW=1 CCREW_ALLOW_UNAUTH_VOICE=1 bash
+  packaging/build-desktop.sh` succeeded (arm64 `.dmg` and `.zip`, 0.17.0).
+  Not installed or launched.
 
 ### 2026-11-20 — `bdc652697` (branch `sync/upstream-2026-11-20`)
 - **Range:** `73e3275d9..bdc652697`, 2932 upstream commits. Stacked on the
