@@ -34,8 +34,8 @@ import { signedInNow } from '../pages/developer/kiroSignInState'
 import { FEATURE_REQUEST_FORM_URL, FEATURE_REQUEST_ROW_META_KEY } from '../prompts/featureRequest'
 import { isWorkflowRunTool } from '../pages/chat/WorkflowRunCard'
 import { isSpawnRunTool } from '../pages/chat/SubagentRunCard'
-import { isWorkflowCompletionMessage } from '../pages/chat/WorkflowCompletionCard'
-import { isSubagentCompletionMessage } from '../pages/chat/subagentCompletion'
+import { isWorkflowCompletionMessage } from '../lib/workflowCompletion'
+import { isSubagentCompletionMessage } from '../lib/subagentCompletion'
 import { parseRecoveryMessage } from '../pages/chat/RecoveryCard'
 import CrewmateMessage from '../pages/chat/CrewmateMessage'
 import { CARD_ROLE } from '../cards/ConversationCard'
@@ -570,6 +570,29 @@ describe('a session start that failed twice in a row swaps Resume for the restar
   })
 
 
+  it('hands the restart action to the newest install_removed row only when a restart can run', () => {
+    const onRestartGateway = () => Promise.resolve()
+    const opts = { ...recoverable, onRestartGateway }
+    const removed = (restart: number) =>
+      msg('error', { content: 'x', meta: { notice: 'install_removed', notice_args: { restart } } })
+    const can = [msg('user', { content: 'hi' }), removed(1)]
+    const card = render(can[1], opts, { index: 1, messages: can }) as ReactElement
+    expect(card.props.onRestartGateway).toBe(onRestartGateway)
+    expect(card.props.installRemovedRestart).toBe(true)
+    const cannot = [msg('user', { content: 'hi' }), removed(0)]
+    const quit = render(cannot[1], opts, { index: 1, messages: cannot }) as ReactElement
+    expect(quit.props.onRestartGateway).toBeUndefined()
+    expect(quit.props.installRemovedRestart).toBe(false)
+    // A second send after the first refusal: the newest of the two carries it.
+    const again = [msg('user', { content: 'hi' }), removed(1), msg('user', { content: 'hi' }), removed(1)]
+    const second = render(again[3], opts, { index: 3, messages: again }) as ReactElement
+    expect(second.props.installRemovedRestart).toBe(true)
+    expect(second.props.onRestartGateway).toBe(onRestartGateway)
+    const settled = [msg('user', { content: 'hi' }), removed(1), msg('assistant', { content: 'ok' })]
+    const older = render(settled[1], opts, { index: 1, messages: settled }) as ReactElement
+    expect(older.props.onRestartGateway).toBeUndefined()
+  })
+
   describe('sessionStartRepeatIsNewest — the composer stands down with the card', () => {
     it('is true exactly when the newest card withholds Resume', () => {
       expect(sessionStartRepeatIsNewest([msg('user', { content: 'hi' }), failed()])).toBe(false)
@@ -587,6 +610,68 @@ describe('a session start that failed twice in a row swaps Resume for the restar
       const untagged = () => msg('error', { content: TIMEOUT })
       expect(sessionStartRepeatIsNewest([msg('user', { content: 'hi' }), untagged(), resumed(), untagged()])).toBe(false)
     })
+  })
+})
+
+describe('a run of identical failures draws as one card (#38910)', () => {
+  const notReady = (ts: string) => msg('error', {
+    content: 'The agent could not start because its built-in tools were not ready in time.',
+    ts,
+    meta: { notice: 'tools_not_ready' },
+  })
+  // The `inject` row a Resume press lands as (the RecoveryCard row).
+  const resumed = () => msg('inject', { content: '[Continue — requested by the user]\nplease carry on', meta: { injectKind: 'recovery' } })
+  // A red notice row too, so only its `kind` keeps two of them apart.
+  const denied = (ts: string) => msg('error', { content: 'Access denied. Please check your authentication.', ts, meta: { kind: 'auth_required', notice: 'kas_signed_out' } })
+  const recoverable = { slot: 's1', continuable: true, interrupted: true, onContinue: () => undefined }
+  const drawn = (rows: ChatMessage[]) => rows.map((m, i) => render(m, recoverable, { index: i, messages: rows }))
+
+  it('draws nine Resume-separated failures as one card on the first row, which offers Resume', () => {
+    const rows: ChatMessage[] = [msg('user', { content: 'hi' })]
+    for (let i = 0; i < 9; i++) {
+      if (i > 0) rows.push(resumed())
+      rows.push(notReady(`2026-11-18T20:5${i}:00Z`))
+    }
+    const out = drawn(rows)
+    const card = out[1] as ReactElement
+    expect(card.type).toBe(ErrorCard)
+    expect(card.props.attempts).toEqual(rows.filter(m => m.role === 'error'))
+    expect(card.props.onContinue).toBeTypeOf('function')
+    // Every later failure, and every Resume press between two of them, draws nothing.
+    expect(out.slice(2).every(o => o === null)).toBe(true)
+  })
+
+  it('keeps a different failure as its own card, which ends the run on each side of it', () => {
+    const rows = [
+      msg('user', { content: 'hi' }),
+      notReady('2026-11-18T20:50:00Z'), resumed(), notReady('2026-11-18T20:51:00Z'), resumed(),
+      denied('2026-11-18T20:52:00Z'), resumed(),
+      notReady('2026-11-18T20:53:00Z'), resumed(), notReady('2026-11-18T20:54:00Z'),
+    ]
+    const out = drawn(rows)
+    expect(out.map(o => o !== null)).toEqual([true, true, false, false, true, true, true, true, false, false])
+    expect((out[1] as ReactElement).props.attempts).toEqual([rows[1], rows[3]])
+    expect((out[5] as ReactElement).props.attempts).toBeUndefined()
+    expect((out[7] as ReactElement).props.attempts).toEqual([rows[7], rows[9]])
+    // Resume only on the card whose run holds the chat's newest error.
+    expect((out[1] as ReactElement).props.onContinue).toBeUndefined()
+    expect((out[7] as ReactElement).props.onContinue).toBeTypeOf('function')
+  })
+
+  it('never folds a row that is a card of its own, nor across a reply', () => {
+    const twice = [msg('user', { content: 'hi' }), denied('2026-11-18T20:50:00Z'), resumed(), denied('2026-11-18T20:51:00Z')]
+    expect(drawn(twice).every(o => o !== null)).toBe(true)
+    const answered = [msg('user', { content: 'hi' }), notReady('2026-11-18T20:50:00Z'), msg('assistant', { content: 'Still here.' }), notReady('2026-11-18T20:51:00Z')]
+    const out = drawn(answered)
+    expect(out.every(o => o !== null)).toBe(true)
+    expect((out[1] as ReactElement).props.attempts).toBeUndefined()
+  })
+
+  it('leaves a lone failure, and the Resume press after it, as they are', () => {
+    const rows = [msg('user', { content: 'hi' }), notReady('2026-11-18T20:50:00Z'), resumed()]
+    const out = drawn(rows)
+    expect(out.every(o => o !== null)).toBe(true)
+    expect((out[1] as ReactElement).props.attempts).toBeUndefined()
   })
 })
 
@@ -704,7 +789,7 @@ describe('a capability refusal as the newest state owns recovery', () => {
     it(`${code}: the composer withholds Resume until a new turn opens`, () => {
       const row = msg('error', { content: `${code}: x`, meta: { code, member: 'reviewer' } })
       expect(newestErrorOwnsRecovery([msg('user'), row])).toBe(true)
-      expect(newestErrorOwnsRecovery([msg('user'), row, msg('assistant')])).toBe(false)
+      expect(newestErrorOwnsRecovery([msg('user'), row, msg('assistant', { content: 'ok' })])).toBe(false)
     })
   }
   it('leaves an ordinary error row to Resume', () => {
@@ -834,6 +919,15 @@ describe("a change card in a mate's chat", () => {
     expect(el.props.pos).toBe('cont')
   })
 
+  // #30200: as wide as a mate's bubble, the content column; never a fixed measure.
+  it('takes the content column, like a mate bubble', () => {
+    const el = render(card, { slot: 's1', crewmate: mate }, { index: 0, messages: [card] }) as ReactElement<{ children: ReactElement<{ className?: string }> }>
+    expect(el.type).toBe(CrewmateMessage)
+    const cls = el.props.children.props.className ?? ''
+    expect(cls).toMatch(/(^|\s)max-w-full(\s|$)/)
+    expect(cls).not.toMatch(/(^|\s)max-w-(?!full(\s|$))/)
+  })
+
   it('stays a plain card outside a mate chat', () => {
     const el = render(card, { slot: 's1' }, { index: 0, messages: [card] }) as ReactElement
     expect(el.type).not.toBe(CrewmateMessage)
@@ -865,7 +959,7 @@ describe('a turn that hit its time limit links to the setting', () => {
   })
 })
 
-describe('newestErrorOwnsRecovery -- one rule for the composer beneath the four remedy cards', () => {
+describe('newestErrorOwnsRecovery -- one rule for the composer beneath the remedy cards', () => {
   const user = () => msg('user', { content: 'hi' })
   const failed = () => msg('error', { content: 'Request session/new timed out after 90s', meta: { kind: 'session_start_failed' } })
   const resumed = () => msg('inject', { content: '[Continue -- requested by the user]', meta: { injectKind: 'recovery' } })
@@ -882,6 +976,32 @@ describe('newestErrorOwnsRecovery -- one rule for the composer beneath the four 
   it.each(owners)('holds under %s, and lets go once a later turn opens', (_label, rows) => {
     expect(newestErrorOwnsRecovery(rows)).toBe(true)
     expect(newestErrorOwnsRecovery([...rows, msg('user', { content: 'again' })])).toBe(false)
+  })
+
+  // The text-less row a turn's file changes ride on, which lands after the turn's error row.
+  const fileChanges = () => msg('assistant', { content: '', meta: { file_changes: [{ path: 'notes.md' }] } })
+  const everyRemedyCard: Array<[string, ChatMessage[]]> = [
+    ...owners,
+    ['an image repair', [user(), msg('error', { content: 'Image too large.', meta: { kind: 'image_repair' } })]],
+    ['a capability refusal', [user(), msg('error', { content: 'Capabilities changed.', meta: { code: 'materialization_changed' } })]],
+    ['a host with no sandbox', [user(), msg('error', { content: 'No sandbox.', meta: { code: 'host_sandbox_unavailable' } })]],
+    ['a removed install', [user(), msg('error', { content: 'Restart Kiro Crew.', meta: { notice: 'install_removed' } })]],
+  ]
+
+  it.each(everyRemedyCard)('holds under %s with the row its file changes ride on below it', (_label, rows) => {
+    expect(newestErrorOwnsRecovery(rows)).toBe(true)
+    expect(newestErrorOwnsRecovery([...rows, fileChanges()])).toBe(true)
+    expect(newestErrorOwnsRecovery([...rows, fileChanges(), msg('assistant', { content: 'ok' })])).toBe(false)
+    // A later turn with no opener row (an agent-started one) that ran tools.
+    expect(newestErrorOwnsRecovery([...rows, msg('tool', { content: 'fs_write a.py' }), fileChanges()])).toBe(false)
+  })
+
+  it('holds under an image repair with a status notice between it and the row its file changes ride on', () => {
+    // The image repair card reads past status notices; one is no turn row either.
+    const notice = msg('assistant', { content: 'Task run finished.', meta: { kind: 'taskrunner_notice' } })
+    const repair = msg('error', { content: 'Image too large.', meta: { kind: 'image_repair' } })
+    expect(newestErrorOwnsRecovery([user(), repair, notice, fileChanges()])).toBe(true)
+    expect(newestErrorOwnsRecovery([user(), repair, fileChanges(), notice])).toBe(true)
   })
 
   it('does not hold for an error with no remedy of its own, such as a throttle, nor for no error', () => {

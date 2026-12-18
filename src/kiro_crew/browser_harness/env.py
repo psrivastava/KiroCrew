@@ -1,10 +1,12 @@
 """The daemon's environment: telemetry off, cloud unreachable, browser = the relay.
 
-Browser Harness 0.1.13 reads its switches from the environment, and the defaults
-point the wrong way for Kiro Crew: telemetry is PostHog, ON by default, and its
-``browser_harness_run`` event carries the agent's whole script plus up to 20,000
-characters of output with no scrubbing; a ``BROWSER_USE_API_KEY`` or ``BU_BROWSER_ID``
-in the environment turns the daemon into a client of Browser Use's hosted browser.
+Browser Harness 0.1.16 reads its switches from the environment, and the defaults
+point the wrong way for Kiro Crew: usage telemetry is PostHog and ON by default; the
+``library_feedback`` and ``library_judgement`` events (``report.py``) go to a second,
+hard-coded PostHog host that ``BH_POSTHOG_HOST`` does not move; a
+``BROWSER_USE_API_KEY`` or ``BU_BROWSER_ID`` in the environment turns the daemon into a
+client of Browser Use's hosted browser; and tab ownership (``BH_OWNER``, else a host
+agent's session id) decides which tabs a caller may drive.
 
 :func:`daemon_env` is the ONE function that builds the daemon's environment, so the
 fence below is pinned by a single test rather than spread over call sites. Every
@@ -15,7 +17,7 @@ environment carries it (``test_browser_harness_env``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 
 #: Harness's three telemetry switches (``telemetry.DISABLE_ENVS``). All three are
 #: set because the package reads any one of them.
@@ -45,6 +47,30 @@ FORCED_ENV: Mapping[str, str] = {
     # The CLI's PyPI version probe. The gateway never runs the CLI, but the switch
     # costs nothing and keeps the daemon's process tree off the network.
     "BH_UPDATE_CHECK": "0",
+    # ``report.py``'s own off switch: neither feedback nor run reports are sent, to
+    # the host it posts to directly. The telemetry switches stop both in this
+    # release too; this one stops them whatever a release ties to telemetry.
+    "BROWSER_USE_OFFLINE": "1",
+    # Withholds the texts of those reports if anything ever sends one.
+    "BROWSER_USE_ZDR": "1",
+    # The gateway's own worker's owner (status reads, tab lists). Each chat window's
+    # worker overrides it with that window's own name (``windows.owner_for``), so the
+    # daemon keeps one current tab per window and refuses one window's helpers on
+    # another's tab. A fixed name, never an inherited host-agent session id, which
+    # would change between gateway lives and leave tabs the daemon reloads after a
+    # restart (``bu-<name>.owners.json``) held by an owner that never comes back.
+    "BH_OWNER": "kirocrew",
+    # Never give an owner's tabs back for being idle: a released tab could be taken
+    # by another chat window's owner, and a released current tab fails the next call.
+    # A window's tabs are closed by the gateway instead (``windows``).
+    "BH_OWNER_IDLE": "inf",
+    "BH_OWNER_FORGET": "inf",
+    # How long ``Page.navigate``/``Page.reload`` and JS evaluation wait for the
+    # browser; Harness's default is 30 s, every other call's 5 s. 5 s for these too:
+    # a page an open dialog holds fails its next helper in 5 s, and ``run_op``
+    # answers ``dialog_open`` then. The ``navigate`` op's own wait is
+    # ``helper_worker.NAVIGATE_RESPONSE_TIMEOUT_S``.
+    "BH_IPC_TIMEOUT": "5",
 }
 
 #: Variables removed from the daemon's environment. Each is a way into Browser
@@ -76,6 +102,17 @@ REMOVED_ENV: tuple[str, ...] = (
     "BH_TMP_DIR",
     "BH_RUNTIME_DIR_SHARED",
     "BH_TMP_DIR_SHARED",
+    # The daemon's lifetime and the browser's are the supervisor's: an idle exit,
+    # an exit when some other pid dies, or a close of the browser on exit would
+    # end them under a chat.
+    "BH_IDLE_TIMEOUT",
+    "BH_IDLE_EXIT",
+    "BH_OWNER_PID",
+    "BH_OWNS_BROWSER",
+    "BH_CLOSE_IDLE_TABS",
+    # The opt-in CDP deny list refuses calls the gateway's ops make; a value
+    # inherited from the gateway's shell would break them.
+    "BH_CDP_DENY",
 )
 
 
@@ -100,6 +137,19 @@ def _with_loopback_bypass(value: str) -> str:
     return ",".join(entries)
 
 
+def add_loopback_bypass(env: MutableMapping[str, str]) -> None:
+    """Add the loopback names to both ``NO_PROXY`` spellings of *env*, in place.
+
+    One merged value for both spellings: a bypass present under one and not the
+    other would still leave one of the two libraries proxying the loopback hop.
+    Also what a KAS engine is started with where the gateway serves the MCP
+    registry loopback site, so the site's TCP peer is the engine and not a proxy.
+    """
+    bypass = _with_loopback_bypass(",".join(env.get(k, "") for k in NO_PROXY_KEYS))
+    for key in NO_PROXY_KEYS:
+        env[key] = bypass
+
+
 def daemon_env(base: Mapping[str, str], relay_url: str) -> dict[str, str]:
     """The environment the Harness daemon is started with.
 
@@ -113,10 +163,5 @@ def daemon_env(base: Mapping[str, str], relay_url: str) -> dict[str, str]:
     env = {k: v for k, v in base.items() if k not in REMOVED_ENV}
     env.update(FORCED_ENV)
     env[CDP_URL_ENV] = relay_url
-    # One merged value for both spellings: a bypass present under one and not the
-    # other would still leave one of the two libraries proxying the loopback hop.
-    merged = ",".join(env.get(k, "") for k in NO_PROXY_KEYS)
-    bypass = _with_loopback_bypass(merged)
-    for key in NO_PROXY_KEYS:
-        env[key] = bypass
+    add_loopback_bypass(env)
     return env

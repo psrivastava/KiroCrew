@@ -46,7 +46,9 @@ need no display and never call Bedrock.
    test job does) so the gateway's sandbox can actually run the fake backend -- without
    it every chat turn renders a sandbox error, and the tester reports that as the UI.
 2. `boot.sh` starts Xvfb `:99` at 1600x1000, seeds a throwaway `KIROCREW_HOME`, starts
-   the gateway with `KIROCREW_KIRO_BIN` pointed at
+   the gateway with its workspace root (`KIROCREW_WORKSPACE`) inside that home, so a
+   local run never writes chat or task folders into the operator's own workspace, and
+   with `KIROCREW_KIRO_BIN` pointed at
    `kiro_crew.testing.fake_acp_backend` (so chat replies without kiro-cli or a
    login; spawned as the KAS relay -- which is how crew-member DMs run by default --
    the fake also reports every managed MCP server `connected`, since the KAS
@@ -80,7 +82,7 @@ The harness speaks the Bedrock Messages API through `boto3` in `us-west-2` under
 role trusted for schedule/dispatch: a lane-scoped `GUI_TEST_BEDROCK_ROLE_ARN` when
 configured, else the shared scheduled-workflow fallback `SHIP_REPORT_BEDROCK_ROLE_ARN`
 (`bedrock:InvokeModel` only, all Anthropic model ids -- the same fallback
-`fix-loop-analysis.yml` and `issue-triage.yml` use). The review lanes'
+`ship-report.yml` and `issue-triage.yml` use). The review lanes'
 `AWS_BEDROCK_ROLE_ARN` is trusted for `pull_request` events only and is not used here.
 It first offers
 the native computer-use tool (`computer_20251124` under the
@@ -145,7 +147,7 @@ answered from any run page without opening the YAML.
 - `feature` is a slug from the closed registry `scenarios.FEATURES`, one per product
   area, in report order: `chat`, `side-panel`, `terminal`, `sidebar`, `navigation`,
   `topbar`, `search`, `members`, `capabilities`, `connections`, `memory`, `knowledge`,
-  `artifacts`, `files`, `browser-panel`, `apps`, `task-runner`, `worlds`, `dev-fleet`,
+  `artifacts`, `files`, `browser-panel`, `apps`, `task-runner`, `dev-fleet`,
   `schedule`, `api`, `webhooks`, `channels`, `voice`, `notifications`, `computer-use`,
   `instances`, `remote-instances`, `popout`, `auth`, `onboarding`, `settings`, `themes`,
   `security`, `developer`. A closed list, not a free-form slug, so a typo cannot split

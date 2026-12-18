@@ -476,9 +476,13 @@ def test_run_chat_keeps_its_entry_signature() -> None:
         "_attachments",
         "_attachment_meta",
         "_synthetic_payload",
+        "_text_injected",
+        "_typed_beside_mention",
+        "_carried_user_segment",
         "_replay",
         "_synthetic_recovery_turn",
         "_replays_completion",
+        "_recovery_sender",
         "_steer_possibly_delivered",
         "_responsive_human",
         "_responsive_protected",
@@ -495,16 +499,21 @@ def test_run_chat_keeps_its_entry_signature() -> None:
         "_directive_source_channels",
         "_directive_owner_origin",
         "_commands_off",
+        "_expansions_off",
         "_recovery_echo_owed",
         "_card_origin",
         "_prompt_on_channel",
+        "_mirror_reply_only",
+        "_slack_voice",
         "_turn_actor",
+        "_sound_automation",
         "_agent_started",
         "regenerate_hint",
         "_on_consumed",
         "_on_irreversibly_consumed",
         "monitor_completion",
         "_current_message",
+        "_queued_entries",
     ]
     assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in list(sig.parameters.values())[4:])
     assert inspect.iscoroutinefunction(cr._run_chat)
@@ -1213,12 +1222,14 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
         "dashboard/chat_turn/eager_spawn.py",
         "dashboard/chat_turn/elicitation_prompt.py",
         "dashboard/chat_turn/file_changes.py",
+        "dashboard/chat_turn/grant_override.py",
         "dashboard/chat_turn/mcp_oauth_notice.py",
         "dashboard/chat_turn/mcp_session.py",
         "dashboard/chat_turn/model_fallback.py",
         "dashboard/chat_turn/native_cards.py",
         "dashboard/chat_turn/permission_prompt.py",
         "dashboard/chat_turn/prompt_assembly.py",
+        "dashboard/chat_turn/prompt_file_notice.py",
         "dashboard/chat_turn/queue_drain.py",
         "dashboard/chat_turn/recipient.py",
         "dashboard/chat_turn/segment_flush.py",
@@ -1247,6 +1258,7 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
         "dashboard/chat_turn/tool_approval.py",
     ),
     r"\.approve_tool\(": (
+        "dashboard/chat_turn/grant_override.py",
         "dashboard/chat_turn/permission_prompt.py",
         "dashboard/chat_turn/tool_approval.py",
     ),
@@ -1282,11 +1294,12 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
     # The dashboard turn is EXEMPT from the turn ceiling (test_turn_ceiling.py lists its
     # begin_turn homes): no part of the turn composes the ceiling.
     r"turn_ceiling\.gate\(": (),
-    # test_session_control_set_model.py orders the model pick before these two anchors in
-    # _turn_admit; each lives only in its homes, so the turn's own copy stays there.
+    # test_session_control_set_model.py orders the model pick before these two anchors,
+    # the consume in the turn's live-session settle and the model read in _turn_admit;
+    # each lives only in its homes, so the turn's own copy stays there.
     r"await _consume_pending_reset\(state, slot\)": (
         "dashboard/chat_turn/eager_spawn.py",
-        "dashboard/chat_turn/turn_admission.py",
+        "dashboard/chat_turn/live_session_settle.py",
     ),
     r"_requested_model = slot\.model": (
         "dashboard/chat_turn/eager_spawn.py",
@@ -1309,6 +1322,7 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
     r"create_task\(": (
         "dashboard/chat_turn/account_identity.py",
         "dashboard/chat_turn/eager_spawn.py",
+        "dashboard/chat_turn/mcp_session.py",
         "dashboard/chat_turn/prompt_assembly.py",
         "dashboard/chat_turn/queue_cycle.py",
         "dashboard/chat_turn/queue_drain.py",
@@ -1318,6 +1332,7 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
     ),
     r"ensure_future\(": (
         "dashboard/chat_turn/file_changes.py",
+        "dashboard/chat_turn/mirror_stream_renewal.py",
         "dashboard/chat_turn/queue_cycle.py",
         "dashboard/chat_turn/queue_drain.py",
     ),
@@ -1365,14 +1380,17 @@ _GUARDED_CONSTRUCT_HOMES: dict[str, tuple[str, ...]] = {
     r"slot\._infra_retries = 0": (
         "dashboard/chat_turn/acp_recovery.py",
         "dashboard/chat_turn/stop_recovery.py",
+        "dashboard/chat_turn/turn_entry.py",
         "dashboard/chat_turn/turn_failures.py",
     ),
     r"slot\._transient_5xx_retries = 0": (
         "dashboard/chat_turn/acp_recovery.py",
         "dashboard/chat_turn/stop_recovery.py",
+        "dashboard/chat_turn/turn_entry.py",
         "dashboard/chat_turn/turn_failures.py",
     ),
     r"\bmemory_store=": (
+        "dashboard/chat_turn/pre_tool_gate.py",
         "dashboard/chat_turn/prompt_assembly.py",
         "dashboard/chat_turn/turn_admission.py",
     ),

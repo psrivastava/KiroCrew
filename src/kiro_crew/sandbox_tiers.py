@@ -21,7 +21,7 @@ import kiro_crew as _kiro_crew_pkg
 from kiro_crew import sandbox_plan
 from kiro_crew.apps import agent_readonly_dirs, credential_masks
 from kiro_crew.atomic_write import refuse_linked_parent
-from kiro_crew.config.paths import config_dir, kiro_agents_dir
+from kiro_crew.config.paths import config_dir, kiro_agents_dir, mate_agents_dir
 from kiro_crew.platform import current_context
 from kiro_crew.sandbox_leaves import (
     _CREW_HIDDEN_DIRS,
@@ -58,6 +58,21 @@ def _resolved_kiro_agents_targets() -> list[str]:
     """
     try:
         return [os.path.normpath(str(kiro_agents_dir()))]
+    except Exception:
+        return []
+
+
+def _resolved_mate_ledger_targets() -> list[str]:
+    """The RESOLVED Bot-move ledger (``mates/migrated.json``), sealed read-only as a file.
+
+    It holds a moved Bot's held limits, which the gateway's approval gates read, so a
+    sandboxed process that rewrites it stops those calls asking a person. Only the
+    unsandboxed gateway writes it. Resolved per spawn, as spelled and as its resolved
+    path when that differs (Seatbelt matches the resolved one). Never raises.
+    """
+    try:
+        ledger = os.path.normpath(str(mate_agents_dir().parent / "migrated.json"))
+        return list(dict.fromkeys((ledger, os.path.realpath(ledger))))
     except Exception:
         return []
 
@@ -271,17 +286,69 @@ def app_backend_secret_mask_targets() -> tuple[str, ...]:
     routes, the one app that does, run inside the gateway). ``apps/backend.py`` passes
     these paths as ``extra_hidden_dirs``, so the plan masks the files and leaves
     ``run`` itself readable. Both data-home spellings and a relocated data home are
-    covered; only files that exist at spawn time are listed.
+    covered; files that exist at spawn time are listed.
 
-    shortcut: a ``gateway-*.secret`` written after the spawn is not masked for it;
+    A backend started at gateway boot is spawned BEFORE the gateway writes this
+    generation's files, so the files of the gateway's own listener (named by
+    ``KIROCREW_BOUND_PORT``) and ``.local_secret`` are created empty in the live data
+    home first, on POSIX, and listed like the rest. The gateway writes each one in
+    place, so the backend keeps seeing the empty stand-in after the write.
+
+    shortcut: a file under a data-home spelling other than the live one, or for a
+    listener this gateway does not name, is masked only if it exists at spawn;
     upgrade by masking ``run`` once the launcher lives outside it.
     """
+
+    def bound_gateway_secret_paths(run_dir: str) -> tuple[str, ...]:
+        """This gateway's own listener files by name; ``KIROCREW_BOUND_PORT`` names the port.
+
+        The listener files carry the bound address in their name, which the environment
+        keeps only in part, so the four loopback and wildcard spellings and
+        ``KIROCREW_BOUND_HOST`` are all named.
+        """
+        try:
+            port = int(os.environ.get("KIROCREW_BOUND_PORT", "").strip())
+        except ValueError:
+            return ()
+        if not 1 <= port <= 65535:
+            return ()
+        from kiro_crew.instances import run_marker
+
+        bound = os.environ.get("KIROCREW_BOUND_HOST", "").strip()
+        hosts = dict.fromkeys(("127.0.0.1", "::1", "0.0.0.0", "::", bound))
+        names = [run_marker.secret_file_name(port)]
+        names.extend(run_marker.listener_secret_file_name(port, h) for h in hosts if h)
+        return tuple(os.path.join(run_dir, n) for n in names)
+
+    def precreate_empty(path: str) -> None:
+        """Create *path* empty and owner-only if absent; never follow a link."""
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        except FileExistsError:
+            pass
+        except OSError:
+            logger.warning("could not precreate %s for the secret mask", os.path.basename(path))
+
     home = str(Path.home())
     roots = [os.path.join(home, prefix) for prefix in _CREW_HOME_PREFIXES]
+    live_root = ""
     try:
-        roots.append(str(config_dir()))
+        live_root = os.path.normpath(str(config_dir()))
+        roots.append(live_root)
     except Exception:  # pragma: no cover - defensive; a spawn must not fail on this
         logger.debug("could not resolve the crew data home for secret masking", exc_info=True)
+    bound_names: tuple[str, ...] = ()
+    if live_root and os.name == "posix":
+        run_dir = os.path.join(live_root, "run")
+        bound_names = bound_gateway_secret_paths(run_dir)
+        if bound_names:
+            try:
+                os.makedirs(run_dir, mode=0o700, exist_ok=True)
+            except OSError:
+                logger.warning("could not create the run directory for the secret mask")
+            else:
+                for path in (os.path.join(live_root, ".local_secret"), *bound_names):
+                    precreate_empty(path)
     targets: list[str] = []
     for root in dict.fromkeys(os.path.normpath(r) for r in roots):
         targets.append(os.path.join(root, ".local_secret"))
@@ -978,6 +1045,46 @@ def _relocated_crew_targets(leaves: tuple[str, ...]) -> list[str]:
     return out
 
 
+#: The HOST's credential leaves a pod's sandbox masks. In-sandbox Crew readers need
+#: these only in their OWN data home (``_CREW_SANDBOX_VISIBLE_LEAVES``), and a pod's is
+#: its ``KIROCREW_HOME``, so the host's copies have no in-pod reader. The host lends a
+#: pod its sign-in over its dashboard socket to the pod's unsandboxed gateway
+#: (``pod_host_sign_in``), never through these files.
+_POD_HOST_CREW_SECRET_LEAVES: tuple[str, ...] = ("run", "trust", "sel_hmac.key", ".local_secret")
+
+
+def _pod_host_crew_secret_targets(
+    aliases: tuple[tuple[str, str, int, int], ...] = (),
+) -> list[str]:
+    """In a pod, the host data home's :data:`_POD_HOST_CREW_SECRET_LEAVES`.
+
+    Gated on ``KIROCREW_POD == "1"`` like :func:`_pod_os_home_targets`, so a non-pod
+    session's mask is unchanged. The host home is taken as ``$HOME`` under each
+    :data:`_CREW_HOME_PREFIXES` spelling, skipping one that is the pod's own data home:
+    string-equal to it, or an alias of it in *aliases* (:func:`_crew_home_alias_roots`,
+    resolved once by the pre-spawn pass), so the pod's own copies are never masked.
+    shortcut: a host whose own ``KIROCREW_HOME`` is relocated is not covered; upgrade by
+    passing the host home into the pod environment if such hosts run pods.
+    ``normpath``, never ``realpath``, and never raises.
+    """
+    if os.environ.get("KIROCREW_POD") != "1":
+        return []
+    try:
+        home = str(Path.home())
+        own = os.path.normpath(str(config_dir()))
+    except Exception:  # pragma: no cover - defensive; a spawn must not fail on this
+        logger.debug("could not resolve the pod's host data home for masking", exc_info=True)
+        return []
+    own_aliases = {os.path.normpath(alias) for alias, *_rest in aliases}
+    out: list[str] = []
+    for prefix in _CREW_HOME_PREFIXES:
+        root = os.path.normpath(os.path.join(home, prefix))
+        if root == own or root in own_aliases:
+            continue
+        out.extend(os.path.join(root, leaf) for leaf in _POD_HOST_CREW_SECRET_LEAVES)
+    return out
+
+
 #: Tier leaves NOT re-anchored under a pod child's remapped home, because they ARE
 #: the pod's own MCP OAuth grant store: the child WRITES its grants under this tree
 #: and ``mcp_grant`` stats them there, so bind-masking it empty would discard every
@@ -1183,6 +1290,12 @@ _CC_FILES: list[str] = [
 # Scrubbed in ALL modes (standard + strict) — credential_process reads
 # from ~/.aws/config, not env vars, so scrubbing is always safe.
 #
+# The AWS key set goes as a whole: the key id, the secret key, the session token
+# and the older security-token alias. A child left with the id alone fails every
+# ``aws`` call with "Partial credentials found in env", which also breaks the
+# file routes that would have worked. ``AWS_PROFILE``, ``AWS_CONFIG_FILE`` and
+# ``AWS_SHARED_CREDENTIALS_FILE`` are not keys and stay.
+#
 # NOTE (applies to this list AND ``_AGENT_DENIED_ENV_KEYS`` below): inherited
 # ``ANTHROPIC_*`` / ``CLAUDE_CODE_*`` variables must keep flowing to
 # claude-harness children — the gateway's env-passthrough contract in
@@ -1190,8 +1303,10 @@ _CC_FILES: list[str] = [
 # section). Adding either namespace here silently breaks the custom-endpoint
 # auth documented in docs/guides/custom-llm-backend.md.
 _SENSITIVE_ENV_PREFIXES: list[str] = [
+    "AWS_ACCESS_KEY_ID",
     "AWS_SECRET",
     "AWS_SESSION",
+    "AWS_SECURITY_TOKEN",
     "SSH_AUTH_SOCK",
     "GNUPGHOME",
     "GIT_ASKPASS",
@@ -1295,6 +1410,19 @@ _AGENT_DENIED_ENV_KEYS: list[str] = [
     "KIROCREW_POLICY_MAX_CACHE_AGE_SECS",
     "KIROCREW_POLICY_ON_UNAVAILABLE",
     "KIROCREW_POLICY_CACHE_ONLY",
+    # The operator's client secret for each pre-registered Connections provider
+    # (``connections.oauth_clients.client_secret_env_name``); only the gateway reads
+    # one. Concrete names for the reason above; ``test_connections_oauth_clients``
+    # pins them against the registry's pre-registered providers.
+    "KIROCREW_CONNECTIONS_GITHUB_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_ASANA_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GMAIL_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GOOGLE_DRIVE_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GOOGLE_CALENDAR_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GOOGLE_SHEETS_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GOOGLE_DOCS_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_GOOGLE_SLIDES_CLIENT_SECRET",
+    "KIROCREW_CONNECTIONS_SLACK_CLIENT_SECRET",
 ]
 
 

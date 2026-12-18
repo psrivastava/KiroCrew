@@ -349,9 +349,9 @@ class OwnerClaim:
         return self.snapshot()
 
     def _web_client(self, bot: str) -> Any:
-        from slack_sdk.web.async_client import AsyncWebClient
+        from kiro_crew.slack.web_api import async_web_client
 
-        return AsyncWebClient(token=bot, timeout=int(_SLACK_TIMEOUT_SECS))
+        return async_web_client(bot, timeout=int(_SLACK_TIMEOUT_SECS))
 
     def _socket_client(self, app: str, web: Any) -> Any:
         from kiro_crew.slack.socket_mode_proxy import ProxySelectingSocketModeClient
@@ -486,7 +486,7 @@ class OwnerClaim:
         if not current_context().slack_gate.check_message_origin(self._team):
             return False
         user = event.get("user")
-        if not isinstance(user, str) or not USER_ID_RE.match(user):
+        if not isinstance(user, str) or not USER_ID_RE.fullmatch(user):
             return False
         info = await self._user_info(user)
         if info is None or not self.is_open:

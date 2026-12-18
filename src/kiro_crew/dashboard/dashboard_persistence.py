@@ -11,11 +11,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from kiro_crew.dashboard import slot_window_release
+from kiro_crew.dashboard.ready_worker import unlisted as unlisted_ready_workers
 from kiro_crew.dashboard.slot_registry import SlotRegistry, TakeoverBasis
 
 AtomicWriter = Callable[..., None]
@@ -99,6 +102,7 @@ class DashboardPersistenceCoordinator:
     async def _flush_loop(self, owner: Any) -> None:
         """Periodically save dirty slots so a crash loses at most one interval."""
         shutdown_event = self._shutdown_event_provider()
+        last_release = time.monotonic()
         while not shutdown_event.is_set():
             try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=owner._FLUSH_INTERVAL)
@@ -114,6 +118,15 @@ class DashboardPersistenceCoordinator:
 
             for slot in list(owner._slots.values()):
                 apply_pending_slot_memory_mode(owner, slot)
+            # After the flush, so a window it just saved can be released now.
+            if time.monotonic() - last_release >= slot_window_release.RELEASE_INTERVAL_SECS:
+                last_release = time.monotonic()
+                try:
+                    slot_window_release.release_idle_windows(owner, now=time.time())
+                except Exception:
+                    self._logger_provider().warning(
+                        "Releasing idle chat windows failed", exc_info=True
+                    )
 
     def flush_slot_now(
         self, owner: Any, slot: Any, takeover_basis: TakeoverBasis | None = None
@@ -413,6 +426,7 @@ class DashboardPersistenceCoordinator:
         """The body of :meth:`_persist_open_slots`, with its lock already held."""
         try:
             path = self._config_dir_provider() / "open_slots.json"
+            ready = unlisted_ready_workers(owner)
             # Incognito, temporary, and future non-persistent modes must never
             # be resurrected by a later gateway process.
             keys = [
@@ -424,6 +438,8 @@ class DashboardPersistenceCoordinator:
                 # resurrect a half-hydrated slot. Its constructor adds it on the
                 # normal flush once construction ends.
                 and name not in getattr(owner, "_slots_under_construction", ())
+                # An untaken ready worker is no tab yet: a restart does not reopen it.
+                and name not in ready
             ]
             # A transient read failure during restore must not let the next
             # live-slot snapshot erase the unread key permanently. The restore
@@ -585,16 +601,29 @@ class DashboardPersistenceCoordinator:
         and the next call retries. Latching an empty map here would let the
         next flush replace the file with only the live readings and destroy
         every other tab's saved reading. Content that was read but does not
-        parse (truncated or non-object JSON) holds nothing recoverable, so it
-        is treated as empty and latched, and the next write repairs the file.
+        parse (undecodable bytes, truncated or non-object JSON) holds nothing
+        recoverable, so it is treated as empty and latched, and the next write
+        repairs the file.
         """
         with owner._context_snapshots_lock:
             if owner._context_snapshots_loaded:
                 return True
         try:
-            text = (self._config_dir_provider() / "context_snapshots.json").read_text()
+            text = (self._config_dir_provider() / "context_snapshots.json").read_text(
+                encoding="utf-8"
+            )
         except FileNotFoundError:
             text = None
+        except UnicodeDecodeError:
+            # Read, but not text: damage, like content that does not parse, so it
+            # is merged as empty below and the next write repairs the file. Caught
+            # by name because it is a ``ValueError`` the OSError clause cannot see,
+            # and a raise here ends the periodic flush loop.
+            self._logger_provider().debug(
+                "context_snapshots.json is not valid text; starting empty",
+                exc_info=True,
+            )
+            text = "{}"
         except OSError:
             self._logger_provider().debug(
                 "context_snapshots.json unreadable; not latching, will retry",

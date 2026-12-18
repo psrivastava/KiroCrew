@@ -6,6 +6,8 @@ import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { safeGetItem, safeSetItem } from '../utils/safeStorage'
 import { useReducedMotion } from '../hooks/useReducedMotion'
+import { useExplorePreview } from '../hooks/usePreviewFlag'
+import { isNotFoundError } from '../api/apiError'
 import MarkdownRenderer from './MarkdownRenderer'
 
 import { i18nT } from '../i18n/t'
@@ -17,6 +19,31 @@ import { Btn, IconButton } from './ui'
 // component module, or importing it drags this file's router and markdown
 // dependencies along with it.
 import { tipDocHref } from '../utils/docsLink'
+
+// The curated-tip copy (100 catalog keys) is needed only once a tip is fetched,
+// so it loads with the tip and stays off the dashboard's first load.
+type CuratedTips = typeof import('../utils/curatedTips')
+
+let curatedTips: CuratedTips | null = null
+let curatedTipsLoad: Promise<void> | null = null
+
+/** Settles once the curated-tip copy has loaded or failed to; never rejects,
+ *  so a failed load leaves every tip as served. */
+export function loadCuratedTips(): Promise<void> {
+  if (!curatedTipsLoad) {
+    curatedTipsLoad = import('../utils/curatedTips').then(
+      (loaded) => { curatedTips = loaded },
+      () => {},
+    )
+  }
+  return curatedTipsLoad
+}
+
+/** Exported for tests, which need to clear the module-scope cache between cases. */
+export function __resetCuratedTipsCache(): void {
+  curatedTips = null
+  curatedTipsLoad = null
+}
 
 // Optional one-click action button on a tip. A single 'route' kind for now:
 // navigate to an internal dashboard path (an exact settings tab/control via
@@ -59,7 +86,8 @@ interface TipCardProps {
   onDismiss: () => void
 }
 
-export function TipCard({ tip, onDismiss }: TipCardProps) {
+export function TipCard({ tip: servedTip, onDismiss }: TipCardProps) {
+  const tip = curatedTips ? curatedTips.localizedTip(servedTip) : servedTip
   const queryClient = useQueryClient()
   const feedbackMutation = useMutation({
     mutationFn: ({ id, action }: { id: string; action: 'dismiss' }) =>
@@ -396,9 +424,11 @@ export function useTipTrigger(isRunning: boolean, suppressed = false, slotKey: s
     return () => clearTimeout(timer)
   }, [isRunning, slotKey, clientGateMs, blocked])
 
-  const { data: tipResponse } = useQuery({
+  const exploreShown = useExplorePreview()
+  const { data: tipResponse, error: tipError } = useQuery({
     queryKey: ['tips-next'],
-    queryFn: api.tipsNext,
+    // A tip waits for the curated copy's load, so it shows localized from its first frame.
+    queryFn: () => Promise.all([exploreShown ? api.tipsNext(true) : api.tipsNext(), loadCuratedTips()]).then(([next]) => next),
     enabled: enabled && isRunning && !suppressed && !blocked && !shownThisTurnRef.current,
     staleTime: 20 * 60 * 1000,
     retry: false,
@@ -437,5 +467,11 @@ export function useTipTrigger(isRunning: boolean, suppressed = false, slotKey: s
   // effects run after render, so on the first frame after switching from a
   // running persistent slot to a running temporary slot the stale tip would
   // otherwise flash before the reset effect fires.
-  return { tip: visible && !suppressed && !blocked ? tip ?? null : null, dismiss }
+  // A failed read is named, not silent. A 404 is a gateway that predates the
+  // route, which is not a failure and would repeat every turn. The query keeps
+  // its last error while disabled, so the error counts only while it may run.
+  const failedRead = enabled && isRunning && !suppressed && !blocked && tipError && !isNotFoundError(tipError)
+    ? (tipError instanceof Error ? tipError.message : String(tipError))
+    : null
+  return { tip: visible && !suppressed && !blocked ? tip ?? null : null, dismiss, error: failedRead }
 }

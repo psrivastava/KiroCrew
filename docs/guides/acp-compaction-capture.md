@@ -18,12 +18,15 @@ command.
 python3 scripts/capture_acp_compaction.py --harness pi
 ```
 
-goose's capture (`test/fixtures/acp_frames/goose/compact-live.jsonl`) was driven with
-three settings worth copying. Its default extensions were turned off except
+goose's capture (`test/fixtures/acp_frames/goose/compact-live.jsonl`) was driven against
+a scripted OpenAI-compatible endpoint on the loopback interface, in a scratch `HOME`.
+The endpoint reports `prompt_tokens` as a quarter of the bytes of the messages it was
+sent, so `used` follows the conversation goose really sent. Three settings are worth
+copying when the model is a real local one. Turn goose's default extensions off except
 `developer`, in a scratch `XDG_CONFIG_HOME`, so the tool list fits a small local
-model's window. The local model's window was larger than the whole session, because a
+model's window. Give the model a window larger than the whole session, because a
 server that cuts the prompt at its window reports the same `used` on every turn. And
-`GOOSE_DISABLE_SESSION_NAMING=1` spared one model call per session.
+set `GOOSE_DISABLE_SESSION_NAMING=1`, which spares one model call per session.
 
 `scripts/capture_acp_compaction.py` spawns the harness the way Crew spawns it, drives
 four ordinary turns, sends `/compact`, drives one more ordinary turn, writes the frames
@@ -38,7 +41,8 @@ give you is a harness that can reach a model.
 
 **A locally served model is the cheapest way to satisfy that, and it needs no
 credential at all.** Both existing corpora were captured that way: the goose fixtures
-were driven against a model served locally with no provider key involved, and the pi
+were driven against a scripted OpenAI-compatible endpoint on the loopback interface with
+a placeholder key, and the pi
 fixtures against a scripted OpenAI-compatible endpoint on the loopback interface named in pi's own `models.json`. A local model also
 keeps a provider catalog out of the frames, which is one of the marker classes a
 fixture is refused for.
@@ -234,8 +238,8 @@ the design:
   and `test_pi_finishes_inside_the_prompt_turn`: one asserts the manual membership, the
   other the inline membership and `capabilities_for(...).compacts_inline`, if step 3 added
   it. If the harness was listed in `TestEveryKnownBackendIsClassified.UNCLASSIFIED`,
-  remove it there; that set is empty on main, and the refusal arm stays covered by the
-  unknown-id case in `TestTheRefusalTextSaysWhatHappens`;
+  remove it there (it holds `strands` and `antigravity`); the refusal arm stays
+  covered by the unknown-id case in `TestTheRefusalTextSaysWhatHappens`;
 - the harness's own backend test, when it has one — `test/test_acp_goose_backend.py`'s
   `test_goose_compacts_inline_on_a_driven_capture` is the shape: it asserts both
   memberships and names the capture in its docstring;

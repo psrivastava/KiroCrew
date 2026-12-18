@@ -18,14 +18,17 @@ if TYPE_CHECKING:
         _FILE_KINDS_MAX_PATHS,
         _FILE_READ_BINARY_EXTS,
         _FILE_READ_SNIFF_BYTES,
+        _UNC_PATH_REFUSED_ERROR,
         MEMORY_DB_FILE,
         SQLITE_SIDECAR_SUFFIXES,
         _path_probe_stall_key,
         _PathProbeBusy,
         _probe_busy_response,
         _probe_request_path,
+        _refuse_if_unverified,
         _run_path_probe,
         _sel,
+        _unc_path_refused,
         atomic_write,
         bounded_read,
         config_dir,
@@ -292,8 +295,12 @@ def _open_checked_file(
         # invalid path, not a crash.
         path = None
     if not path:
+        _refuse_if_unverified(raw_path)
         return _OpenDenied("invalid_path", raw_path)
-    if is_sensitive_path(path) or _is_live_memory_store_file(path):
+    if _is_live_memory_store_file(path):
+        return _OpenDenied("sensitive_path", path)
+    if is_sensitive_path(path):
+        _refuse_if_unverified(path)
         return _OpenDenied("sensitive_path", path)
     if not os.path.isfile(path):
         return _OpenDenied("not_found", path)
@@ -370,6 +377,12 @@ def _open_refusal(denied: _OpenDenied, *, tool_name: str) -> _OpenRefusal:
     code, res = denied.code, denied.path
     if code == "invalid_path":
         _log("denied", res)
+        if _unc_path_refused(res):
+            return _OpenRefusal(
+                web.json_response(
+                    {"error": _UNC_PATH_REFUSED_ERROR, "code": "unc_path_refused"}, status=400
+                )
+            )
         return _OpenRefusal(web.json_response({"error": "invalid or forbidden path"}, status=400))
     if code == "sensitive_path":
         _log("denied", res, "sensitive_path")
@@ -558,6 +571,10 @@ def _classify_request_paths(raws: list[str]) -> list[tuple[str, str, str]]:
         except (OSError, ValueError):
             out.append(("missing", "denied", raw))
             continue
+        except _PathProbeBusy:
+            # One unverifiable path must not turn the whole batch into a retry.
+            out.append(("missing", "denied", raw))
+            continue
         if verdict.kind == "invalid":
             out.append(("missing", "denied", resolved))
         elif verdict.kind == "file":
@@ -685,9 +702,14 @@ def _file_write_blocking(path: str, content: str) -> str | None:
         # the replace installs a fresh inode. The
         # carry is allowlisted to the ACL and user.* names -- it must NOT replay a
         # privilege-bearing security.capability onto caller-supplied content.
+        # newline="" writes the editor's text byte for byte: the read side
+        # decodes the file's own endings unchanged, so the default translation
+        # would turn LF into CRLF on Windows and add a CR per line to a CRLF
+        # file on every save.
         atomic_write(
             path,
             content,
+            newline="",
             mode=_stat_mod.S_IMODE(src_stat.st_mode),
             preserve_access_control_from=src_fd,
             parent_dir_fd=dir_fd,

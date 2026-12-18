@@ -1,8 +1,9 @@
 """Argparse definitions for the ``Start here``, ``Run the gateway`` and ``Set it up`` commands.
 
 One registrar per command of those ``cli_help.COMMAND_GROUPS`` sections: doctor, service,
-status, usage, restart, stop, gateway-pid, logs, token, logout, ledger-sweep, tmp, update,
-setup, config, sandbox, kas and manifest. ``kiro_crew.cli.main`` builds the top-level parser and
+status, usage, restart, stop, gateway-pid, mcp, logs, token, logout, ledger-sweep, tmp,
+update, setup, config, sandbox, kas and manifest. ``kiro_crew.cli.main`` builds the top-level
+parser and
 calls every registrar in the command line's registration order, so a new command of these
 sections gets a registrar here and a call there. The ``gateway`` command's own arguments
 stay in ``cli.py``: ``pod.runtime_boot.target_supports_flag`` reads them from that file.
@@ -163,6 +164,19 @@ def register_update_parser(sub: _Commands) -> None:
             "upstream (git installs only)"
         ),
     )
+    # A plain string, never validated here: argparse's exit 2 is what tells the
+    # hub's "Update remote" this CLI predates the option, so a bad value must be
+    # refused by the update itself (exit 1), never by the parser.
+    update_parser.add_argument(
+        "--release",
+        metavar="VERSION",
+        default=None,
+        help=(
+            "For a git checkout detached at a release tag, move to the release tag "
+            "of VERSION (never an older one) instead of origin's main branch; "
+            "other installs ignore it"
+        ),
+    )
 
 
 def register_stop_parser(sub: _Commands) -> None:
@@ -189,12 +203,16 @@ def register_stop_parser(sub: _Commands) -> None:
             "that already identified the gateway they mean to stop."
         ),
     )
+    # The desktop's "Stop and restart" of an older gateway: a restart, not a stop the
+    # user chose, so the grants kept across other exits are kept (``kept_grants``).
+    stop_parser.add_argument("--keeps-grants", action="store_true", help=argparse.SUPPRESS)
 
 
 def register_restart_parser(sub: _Commands) -> None:
     # restart — service-aware: restarts the systemd/launchd service if active,
-    # otherwise SIGTERMs the foreground gateway and respawns it detached so the
-    # shell returns immediately. Mirrors `stop`.
+    # otherwise asks the foreground gateway to restart itself in place (POSIX),
+    # falling back to a stop and a detached spawn, so the shell returns
+    # immediately. Mirrors `stop`.
     restart_parser = cli_help.add_command(sub, "restart")
     restart_parser.add_argument(
         "--port",
@@ -229,6 +247,30 @@ def register_restart_parser(sub: _Commands) -> None:
     )
 
 
+def register_resume_parser(sub: _Commands) -> None:
+    resume_parser = cli_help.add_command(sub, "resume")
+    resume_parser.add_argument(
+        "sessions",
+        nargs="*",
+        metavar="SESSION",
+        help=(
+            "Session ids to resume (the ?sid= value), as each tab's Resume button. "
+            "Without any, resume the chats the last gateway stop cut."
+        ),
+    )
+    resume_parser.add_argument(
+        "--all",
+        action="store_true",
+        help='Resume every interrupted session, as the sidebar\'s "Resume N sessions".',
+    )
+    resume_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config).",
+    )
+
+
 def register_gateway_pid_parser(sub: _Commands) -> None:
     # gateway-pid — read-only: print the PID holding this home's gateway.lock as
     # JSON, resolved through the same socket-independent lock_holder oracle that
@@ -248,6 +290,23 @@ def register_gateway_pid_parser(sub: _Commands) -> None:
     )
 
 
+def register_mcp_parser(sub: _Commands) -> None:
+    # mcp reload <server> -- retire one MCP server's pooled backends on the
+    # running MCP gateway daemon, so the next session to attach boots a fresh
+    # process. For a boot-time input the pool key cannot see (a token file, an
+    # env key left out of the identity hash); config edits already apply live.
+    mcp_parser = cli_help.add_command(sub, "mcp")
+    mcp_sub = mcp_parser.add_subparsers(dest="mcp_action")
+    reload_parser = mcp_sub.add_parser(
+        "reload",
+        help="Recycle one server's running backends; idle ones stop now, busy ones finish first",
+    )
+    reload_parser.add_argument(
+        "server",
+        help="MCP server name, as it appears in mcp.json (its slash-free alias also works)",
+    )
+
+
 def register_service_parser(sub: _Commands) -> None:
     # service — install/uninstall/status as a system-level systemd unit (Linux,
     # /etc/systemd/system/, requires sudo) or launchd LaunchAgent (macOS,
@@ -255,7 +314,21 @@ def register_service_parser(sub: _Commands) -> None:
     # auto-restarts on crash, and auto-starts on boot.
     svc_parser = cli_help.add_command(sub, "service")
     svc_sub = svc_parser.add_subparsers(dest="service_action")
-    svc_sub.add_parser("install", help="Install and start the gateway service (sudo on Linux)")
+    install = svc_sub.add_parser(
+        "install", help="Install and start the gateway service (sudo on Linux)"
+    )
+    # No default mode: with neither flag the install keeps what the installed
+    # service already starts with (service.controller.install_service).
+    install.add_argument(
+        "--headless",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Start the service's gateway with `gateway --headless`: no dashboard, "
+            "loopback only. Kept by a later `service install` run without the flag; "
+            "--no-headless installs the service with the dashboard again."
+        ),
+    )
     svc_sub.add_parser("uninstall", help="Stop and remove the gateway service (sudo on Linux)")
     svc_sub.add_parser("status", help="Show service status (systemctl/launchctl)")
 
@@ -311,7 +384,7 @@ def register_kas_parser(sub: _Commands) -> None:
         epilog="""
 Examples:
   kirocrew kas install                   # latest pinned engine + Node, from agent.kas_bundle_url
-  kirocrew kas install --version 0.66.117
+  kirocrew kas install --version 0.66.157-node22.23.4
   kirocrew kas install --from ./bundle   # offline: manifest.json + artifacts in a directory
   kirocrew kas status
   kirocrew kas remove
@@ -349,6 +422,102 @@ def register_logs_parser(sub: _Commands) -> None:
     )
 
 
+def register_grants_parser(sub: _Commands) -> None:
+    """``kirocrew grants``: answer an app's grant request and manage the grants apps
+    hold, from a terminal (``cli_grants``, ``cli_grants_held``)."""
+    from kiro_crew.cli_grants import MEMORY_SETTINGS
+
+    # No flag abbreviations here or on a verb: the deny floor reads these words, and an
+    # accepted ``--po`` for ``--port`` is one more spelling it would have to know.
+    grants = cli_help.add_command(sub, "grants", allow_abbrev=False)
+    grants.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config)",
+    )
+    verbs = grants.add_subparsers(dest="grants_command", metavar="<command>", required=True)
+    listed = verbs.add_parser(
+        "requests", help="List the grant requests that wait for an answer", allow_abbrev=False
+    )
+    listed.add_argument("--json", action="store_true", help="Print JSON instead of a table")
+    shown = verbs.add_parser(
+        "show", help="Show one grant request: who asks, and for what", allow_abbrev=False
+    )
+    shown.add_argument("request_id", help="The request's id (greq_...)")
+    shown.add_argument("--json", action="store_true", help="Print JSON instead of text")
+    approve = verbs.add_parser(
+        "approve",
+        help="Approve one request; asks you to type the code the app shows",
+        description=(
+            "Approve one grant request. It shows the request, then asks you to type the "
+            "code the app shows on its own screen. It needs an interactive terminal and "
+            "does not run from an agent session. With no --scope it gives every scope the "
+            "app asked for except bots:chat; with no --bot it gives no Bot."
+        ),
+        allow_abbrev=False,
+    )
+    approve.add_argument("request_id", help="The request's id (greq_...)")
+    approve.add_argument(
+        "--scope",
+        action="append",
+        metavar="SCOPE",
+        help="Give this scope; repeat it. Named once, only the named scopes are given",
+    )
+    approve.add_argument(
+        "--bot", action="append", metavar="BOT", help="Give this Bot; repeat it (default: none)"
+    )
+    approve.add_argument(
+        "--memory",
+        choices=MEMORY_SETTINGS,
+        help="What a Bot's turn for this app does with the Bot's memory (default: read)",
+    )
+    approve.add_argument(
+        "--no-chat-titles", action="store_true", help="Hide chat titles from the chat list"
+    )
+    approve.add_argument(
+        "--entitlement",
+        action="append",
+        metavar="NAME",
+        help="Give this entitlement; repeat it (default: none)",
+    )
+    deny = verbs.add_parser("deny", help="Deny one request", allow_abbrev=False)
+    deny.add_argument("request_id", help="The request's id (greq_...)")
+    deny.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
+    held = verbs.add_parser(
+        "list", help="List the grants apps hold: active and paused", allow_abbrev=False
+    )
+    held.add_argument("--status", choices=("active", "paused"), help="List only these grants")
+    held.add_argument("--json", action="store_true", help="Print JSON instead of a table")
+    person = "It needs an interactive terminal and does not run from an agent session."
+    pause = verbs.add_parser(
+        "pause",
+        help="Pause one grant: its credential is refused until you resume it",
+        description=f"Pause one grant. {person}",
+        allow_abbrev=False,
+    )
+    pause.add_argument("grant_id", help="The grant's id (grt_...)")
+    resume = verbs.add_parser(
+        "resume",
+        help="Resume one paused grant; shows it and asks first",
+        description=f"Resume one paused grant. {person} --yes skips only the question.",
+        allow_abbrev=False,
+    )
+    resume.add_argument("grant_id", help="The grant's id (grt_...)")
+    resume.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
+    revoke = verbs.add_parser(
+        "revoke",
+        help="Revoke one grant for good; shows it and asks first",
+        description=(
+            f"Revoke one grant and every token under it. It cannot be undone. {person} "
+            "--yes skips only the question."
+        ),
+        allow_abbrev=False,
+    )
+    revoke.add_argument("grant_id", help="The grant's id (grt_...)")
+    revoke.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
+
+
 def register_token_parser(sub: _Commands) -> None:
     token_parser = cli_help.add_command(sub, "token")
 
@@ -358,7 +527,26 @@ def register_token_parser(sub: _Commands) -> None:
         default=None,
         help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config)",
     )
-    token_parser.add_argument("--ttl", default="20h", help="Token TTL, e.g. 1h, 30m (default: 20h)")
+    token_parser.add_argument(
+        "--ttl",
+        default="20h",
+        help=(
+            "Lifetime of the credential, e.g. 1h, 30m (default: 20h). Not a "
+            "sign-in limit: a browser that opened the link keeps renewing its "
+            "session, and stays signed in until `kirocrew logout` unless it "
+            "goes unused for 30 days. A printed link must itself be opened "
+            "within 5 minutes"
+        ),
+    )
+    token_parser.add_argument(
+        "--bearer",
+        action="store_true",
+        help=(
+            "Print the credential alone, instead of a dashboard link, for a client "
+            "to send in 'Authorization: Bearer' to the Crew API paths under /v1/. "
+            "POST /v1/chat/completions does not read that header."
+        ),
+    )
     token_parser.add_argument(
         "--embed-parent-port",
         type=int,
@@ -379,6 +567,17 @@ def register_logout_parser(sub: _Commands) -> None:
         type=int,
         default=None,
         help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config)",
+    )
+    # ``None`` is "no --link was given", which is a different ask from a given
+    # value: omitting it revokes every session, so an empty default would make
+    # ``--link ""`` indistinguishable from omitting it and sign everyone out.
+    logout_parser.add_argument(
+        "--link",
+        default=None,
+        help=(
+            "Revoke only this dashboard link (the URL or its token): the link, every "
+            "session it opened and their refresh chains. Other sessions stay signed in."
+        ),
     )
 
 
@@ -435,8 +634,11 @@ Reads this install's usage store directly; no running gateway is needed.
 Examples:
   kirocrew usage                     # spend per day, last 7 days
   kirocrew usage --by model          # the same window, one row per model
+  kirocrew usage --by effort         # one row per reasoning effort the turns asked for
   kirocrew usage --since 2026-11-01  # from that local day through today
   kirocrew usage --days 1 --json     # today, as one JSON document
+  kirocrew usage --days 30 models    # sub-agent runs per model, credits per clean run
+  kirocrew usage models --by-effort  # the same, one row per model and reasoning effort
 """,
     )
     window = usage_parser.add_mutually_exclusive_group()
@@ -455,12 +657,34 @@ Examples:
     )
     usage_parser.add_argument(
         "--by",
-        choices=("model", "agent", "channel", "session"),
+        choices=("model", "agent", "channel", "session", "effort"),
         default=None,
         help="Group the window's totals by this field instead of by day",
     )
     usage_parser.add_argument(
         "--json", action="store_true", help="Print one JSON document instead of a table"
+    )
+    views = usage_parser.add_subparsers(dest="usage_view", metavar="{models}")
+    models = views.add_parser(
+        "models",
+        help="Sub-agent runs per model: how they ended, credits per clean run, median time",
+        description=(
+            "Sub-agent runs per model over the window: runs, clean, partial and error "
+            "endings, credits, credits per clean run and the median run time."
+        ),
+    )
+    # The window stays on the parent, so --days and --since stay one either-or pair.
+    # SUPPRESS: --json given before the view name keeps its value.
+    models.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Print one JSON document instead of a table",
+    )
+    models.add_argument(
+        "--by-effort",
+        action="store_true",
+        help="One row per model and reasoning effort instead of one per model",
     )
 
 

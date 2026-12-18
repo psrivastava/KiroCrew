@@ -173,6 +173,9 @@ the version selector (channel tags track their channel; version tags pin).
 version and GHCR confirms that version's image can be pulled, About names it
 ("Version X is available as a container image") with a Release notes link.
 Nothing is applied from there; you still pull the new image as above.
+Below a required minimum version the dashboard shows that `docker pull`
+command in a prompt that cannot be closed. Pulling alone does not end it:
+recreate the container as above, and it starts on the new image.
 
 ## Networking and security model
 
@@ -232,6 +235,50 @@ Nothing is applied from there; you still pull the new image as above.
   boundary: treat its contents (mounted volumes included) as reachable by
   agent commands, and do not mount host paths you would not hand to the
   agent. The startup log states which posture was chosen.
+
+## Connecting GitHub and other OAuth providers
+
+**Settings → Connections** works in a container with the port mapping above
+and nothing more: no extra published port and no `dashboard.url` change.
+
+1. Register the provider's OAuth app with the redirect URI its card shows
+   (GitHub: `http://127.0.0.1:48101/callback`), as in
+   [the GitHub runbook](oauth-app-registration/github.md). Enter the Client ID
+   and secret on the card, or pass
+   `-e KIROCREW_CONNECTIONS_GITHUB_CLIENT_ID=...` and
+   `-e KIROCREW_CONNECTIONS_GITHUB_CLIENT_SECRET=...`.
+2. Make sure kiro-cli is signed in inside the container
+   (`docker exec -it kirocrew kiro-cli login`, from
+   [First-run setup](#first-run-setup)). Connect starts its sign-in on
+   kiro-cli for a provider with a registered app, whatever backend chats use.
+3. Click **Connect**. A tab opens on "Connecting..." while the gateway asks
+   the provider for an approval address, then moves to the provider's
+   consent page. After you approve, the browser lands on
+   `http://127.0.0.1:48101/callback?code=...`, which your computer cannot
+   reach: the listener for it runs inside the container, bound to the
+   container's own loopback, so publishing that port does not help. Copy
+   the whole address from the address bar, paste it into the card's box,
+   and the gateway completes the sign-in itself.
+
+If the tab stays on "Connecting..." and the card then reports that
+authorization setup timed out, the provider never asked for sign-in within
+90 seconds, so no approval address was made. Retrying alone rarely changes
+that. Check `docker exec kirocrew kiro-cli whoami`, and that the container
+reaches the provider's MCP server (for GitHub, `https://api.githubcopilot.com/mcp/`).
+When you report it, include the `kiro_crew.connections.mint` lines from
+`docker logs kirocrew`.
+
+If the card instead reports that authorization setup failed and
+`docker logs kirocrew` says kiro-cli turned MCP off for this session, kiro-cli
+started no MCP server at all: it could not read the MCP governance setting of
+the account it is signed in to, or MCP is off for that account. First check
+which account that is. **Settings → Kiro Account** says when kiro-cli is
+signed in to another account than Kiro Agent; signing kiro-cli in to the
+account Kiro Agent uses (`docker exec -it kirocrew kiro-cli logout`, then
+`docker exec -it kirocrew kiro-cli login`) is the first thing to try. Also
+check that the container reaches Kiro's management endpoint
+(`https://management.us-east-1.kiro.dev/` for an AWS Builder ID or a us-east-1
+account), then connect again.
 
 ## Sandbox troubleshooting
 
@@ -295,9 +342,11 @@ posture. It prints the standing reminder instead, whenever
 ways to let agent commands through. See
 [Check the startup log](docker-troubleshooting.md#check-the-startup-log).
 
-### A team Crew pod: the container is the boundary
+<a id="a-team-crew-pod-the-container-is-the-boundary"></a>
 
-A team Crew deployed as a workload (`KIROCREW_WORKLOAD_IDENTITY=spiffe`) in a pod
+### A Shared Crew pod: the container is the boundary
+
+A Shared Crew deployed as a workload (`KIROCREW_WORKLOAD_IDENTITY=spiffe`) in a pod
 under the Kubernetes Restricted Pod Security Standard has no inner sandbox: the
 `RuntimeDefault` seccomp profile refuses user namespaces. To run its agent
 commands, set `agent.sandbox_allow_unsandboxed_exec=true` (or
@@ -505,10 +554,11 @@ prefix the build with `DOCKER_BUILDKIT=1`.
 ### Baking in the KAS engine (`BUNDLE_KAS`)
 
 The `agent.kas_bundle` route runs Kiro Crew's own pinned KAS engine instead of
-going through kiro-cli. By default the image does not carry that engine, and
-turning the route on needs `docker exec <container> kirocrew kas install` first,
-which downloads about 55 MB into the home volume. To build an image with the
-engine already inside:
+going through kiro-cli. By default the image does not carry that engine: when
+the gateway starts and finds none, it downloads it (about 55 MB) into the home
+volume, whatever `agent.kas_bundle` says. If that start-time download fails,
+the next chat that takes the route tries again, and `docker exec <container> kirocrew kas install`
+fetches it on demand. To build an image with the engine already inside:
 
 ```
 docker build -f docker/Dockerfile --build-arg BUNDLE_KAS=1 -t kirocrew:dev-kas .
@@ -528,17 +578,22 @@ every `docker exec` command see it. The backend reads it as a second root after
 the home volume's own `kirocrew kas install`, so an engine you install yourself
 still wins. `docker exec <container> kirocrew kas status` reports the baked copy
 as `(built into the app)`. On an image built without `BUNDLE_KAS=1` the
-directory exists but is empty, and nothing reads as built in. The route itself
-stays off until you turn it on:
+directory exists but is empty, and nothing reads as built in.
+
+The image is a packaged build, so with `agent.kas_bundle` unset it prefers the
+built-in engine: KAS chats run on it once you are signed in to Kiro Crew, and a
+container signed in only to kiro-cli stays on kiro-cli until then. If the first
+move to the engine fails, that chat runs on kiro-cli and new chats try the
+engine again after 10 minutes. A saved value always wins. To pin the route
+either way:
 
 ```
-docker exec <container> kirocrew config set agent.kas_bundle true
+docker exec <container> kirocrew config set agent.kas_bundle true   # or false for kiro-cli
 docker restart <container>
 ```
 
-`BUNDLE_KAS` defaults to `0` because the route is still in shadow testing
-(`agent.kas_bundle` defaults to `false`) and the extracted engine adds about
-370 MB to the image.
+`BUNDLE_KAS` defaults to `0` because the extracted engine adds about 370 MB to
+the image.
 
 ## Troubleshooting
 

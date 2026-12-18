@@ -11,7 +11,7 @@ import asyncio
 import dataclasses
 import json
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from relay_client_helpers import (
@@ -22,6 +22,7 @@ from relay_client_helpers import (
     StaticHostTokenSource,
     ready_frame,
 )
+from test_relay_client_lease import FakeLeaseService, StepClock, answer, make_source
 
 from kiro_crew import edition
 from kiro_crew.config.loader import KiroCrewConfig
@@ -53,6 +54,9 @@ def _cfg(**tunnel: object) -> KiroCrewConfig:
     return cfg
 
 
+#: A lease service URL the client may call: a built-in Kiro host.
+KIRO_LEASE_URL = "https://management.us-east-1.kiro.dev"
+
 #: Reserved example names for a relay with no lease service, which must name both.
 _NAMED = {
     "host_url": "wss://host-us-east-1.relay.example/v1/host",
@@ -73,19 +77,52 @@ class _EditionTunnel(DefaultTunnelProvider):
 
 
 class TestSelection:
-    def test_off_by_default(self) -> None:
-        cfg = KiroCrewConfig()
-        # Unset, and with no team key or workload identity that is off.
-        assert cfg.tunnel.relay_enabled is None
-        assert type(build_default_context(cfg).tunnel) is DefaultTunnelProvider
+    def test_a_stored_off_composes_the_default(self) -> None:
+        # The field default is unset, which a personal sign-in hosts on.
+        assert KiroCrewConfig().tunnel.relay_enabled is None
+        assert type(build_default_context(_cfg(relay_enabled=False)).tunnel) is (
+            DefaultTunnelProvider
+        )
 
     def test_relay_enabled_puts_the_relay_client_in_the_slot(self) -> None:
-        provider = build_default_context(_cfg(relay_enabled=True)).tunnel
-        assert isinstance(provider, RelayTunnelProvider)
-        assert provider.enabled() is True
-        # Composition starts nothing: no client, no status, no URL.
-        assert provider.status_snapshot() is None
-        assert provider.public_url() == ""
+        for cfg in (_cfg(relay_enabled=True), _cfg()):
+            provider = build_default_context(cfg).tunnel
+            # Composed lazily: the relay client loads on the first start or status.
+            assert isinstance(provider, bootstrap.LazyRelayTunnelProvider)
+            assert provider.enabled() is True
+            assert provider.public_url() == ""
+            # Composition starts nothing: no client, no status, no URL.
+            assert provider.status_snapshot() is None
+            assert isinstance(provider.loaded(), RelayTunnelProvider)
+            assert provider.public_url() == ""
+            # The tunnel status reads this marker without importing the relay client.
+            assert provider.kiro_relay is True and provider.loaded().kiro_relay is True
+        assert getattr(DefaultTunnelProvider(), "kiro_relay", False) is False
+
+    @pytest.mark.asyncio
+    async def test_the_slot_names_the_endpoint_this_crew_hosts_under(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        async with FakeLeaseService() as lease:
+            lease.queue(200, answer(0))
+            source = make_source(lease, tmp_path, StepClock())
+            monkeypatch.setattr(
+                "kiro_crew.relay_client.provider.lease_token_source", lambda settings: source
+            )
+            lazy = build_default_context(_cfg(relay_enabled=True)).tunnel
+            # No tunnel started: there is no endpoint, and asking loads no relay client.
+            assert lazy.own_endpoint_id() == ""
+            assert lazy.status_snapshot() is None  # loads the provider, as a start does
+            # Before the first lease answer, then the endpoint that answer named.
+            assert lazy.own_endpoint_id() == ""
+            try:
+                await source.current()
+                assert lazy.own_endpoint_id() == answer(0)["endpointId"]
+            finally:
+                await source.aclose()
+        # A host token source with no lease names none.
+        unleased = StaticHostTokenSource(HostCredential(token=TOKEN))
+        assert RelayTunnelProvider(_named(), token_source=unleased).own_endpoint_id() == ""
 
     def test_a_stand_in_config_never_selects_it(self) -> None:
         assert type(bootstrap._public_tunnel_provider(MagicMock())) is DefaultTunnelProvider
@@ -128,7 +165,7 @@ class TestSettings:
 
     def test_with_a_lease_service_the_names_may_stay_empty(self) -> None:
         RelaySettings.from_config(
-            _cfg(relay_lease_url="https://lease.example", relay_lease_credential="/abs/cred")
+            _cfg(relay_lease_url=KIRO_LEASE_URL, relay_lease_credential="/abs/cred")
         ).validate()
 
     @pytest.mark.parametrize(
@@ -189,8 +226,10 @@ class TestSettings:
         self, tmp_path, monkeypatch, caplog, old: dict
     ) -> None:
         # None of these keys ever shipped in a release. A file that still names
-        # one loads, keeps it on save, logs no warning, and the key has no effect.
-        lease = {"relay_lease_url": "https://lease.example", "relay_lease_credential": "/abs/cred"}
+        # one loads, keeps it on save, and the key has no effect. It logs no warning,
+        # except that the old Region key is close enough to the lease Region key to
+        # name it once.
+        lease = {"relay_lease_url": KIRO_LEASE_URL, "relay_lease_credential": "/abs/cred"}
         config_file = tmp_path / "config.json"
         config_file.write_text(
             json.dumps({"tunnel": {"relay_enabled": True, **lease, **old}}), encoding="utf-8"
@@ -203,7 +242,12 @@ class TestSettings:
         settings = RelaySettings.from_config(cfg)
         settings.validate()
         assert (settings.host_url, settings.crew_domain) == ("", "")
-        assert [r.getMessage() for r in caplog.records if key in r.getMessage()] == []
+        named = [r.getMessage() for r in caplog.records if key in r.getMessage()]
+        if key == "relay_region":
+            (hint,) = named
+            assert hint.endswith("tunnel.relay_region (did you mean tunnel.relay_lease_region?)")
+        else:
+            assert named == []
         cfg.save()
         assert json.loads(config_file.read_text(encoding="utf-8"))["tunnel"][key] == old[key]
 
@@ -483,7 +527,7 @@ class TestThroughTheTunnelWrapper:
         [
             ({"relay_lease_token_type": "API_KEY"}, "tunnel.relay_lease_credential is not set"),
             (
-                {"relay_lease_url": "https://lease.example", "relay_lease_token_type": "API_KEY"},
+                {"relay_lease_url": KIRO_LEASE_URL, "relay_lease_token_type": "API_KEY"},
                 "tunnel.relay_lease_credential",
             ),
         ],
@@ -544,15 +588,78 @@ class TestThroughTheTunnelWrapper:
         await server._start_aea_tunnel(app, MagicMock(), cfg, 0)
         assert provider_mod.gateway_ingress() is gateway
 
-    @pytest.mark.parametrize("relay_enabled", [False, None, 1, "true"])
-    async def test_gateway_with_relay_off_never_imports_provider(
-        self, monkeypatch, relay_enabled
+    async def test_the_guard_gets_the_loaded_relay_provider_not_the_lazy_one(
+        self, monkeypatch
     ) -> None:
+        from kiro_crew.dashboard import server
+        from kiro_crew.remote_control import guard as guard_mod
+
+        cfg = _cfg(relay_enabled=True)
+        set_context(build_default_context(cfg))
+        lazy = current_context().tunnel
+        assert isinstance(lazy, bootstrap.LazyRelayTunnelProvider)
+        monkeypatch.setattr(server, "setup_tunnel", AsyncMock(return_value=MagicMock()))
+        handed: list[Any] = []
+        monkeypatch.setattr(
+            guard_mod, "install_for_relay", lambda mgr, provider: handed.append(provider)
+        )
+        app = MagicMock()
+        app.middlewares = []
+        await server._start_aea_tunnel(app, MagicMock(), cfg, 0)
+        # The guard's isinstance check sees the relay provider itself.
+        assert len(handed) == 1 and isinstance(handed[0], RelayTunnelProvider)
+        assert handed[0] is lazy.loaded()
+
+    @pytest.mark.parametrize(
+        ("tunnel", "personal"),
+        [
+            ({}, True),
+            ({"relay_lease_credential": "/k", "relay_lease_token_type": "API_KEY"}, False),
+        ],
+        ids=["personal", "team"],
+    )
+    async def test_the_default_notice_is_told_what_the_relay_started_as(
+        self, monkeypatch, tunnel: dict, personal: bool
+    ) -> None:
+        from kiro_crew.dashboard import server
+        from kiro_crew.remote_control import default_notice
+        from kiro_crew.remote_control import guard as guard_mod
+
+        monkeypatch.delenv("KIROCREW_WORKLOAD_IDENTITY", raising=False)
+        cfg = _cfg(relay_enabled=None, **tunnel)
+        set_context(build_default_context(cfg))
+        monkeypatch.setattr(server, "setup_tunnel", AsyncMock(return_value=MagicMock()))
+        guard = MagicMock()
+        monkeypatch.setattr(guard_mod, "install_for_relay", lambda mgr, provider: guard)
+        announce = AsyncMock()
+        monkeypatch.setattr(default_notice, "announce", announce)
+        app, state = MagicMock(), MagicMock()
+        app.middlewares = []
+        await server._start_aea_tunnel(app, state, cfg, 0)
+        (first_connect,) = guard.on_first_connect.call_args.args
+        # An edit after the start changes nothing: the running relay admits callers
+        # by the config it started with, and the notice says who that is.
+        edit = {"relay_lease_credential": "/k" if personal else "", "relay_lease_token_type": ""}
+        cfg.tunnel = dataclasses.replace(cfg.tunnel, **edit)
+        await first_connect()
+        announce.assert_awaited_once_with(state, personal=personal)
+
+    @pytest.mark.parametrize(
+        "tunnel",
+        [
+            {"relay_enabled": False},
+            # Unset with a token type and no credential: not a personal sign-in.
+            {"relay_enabled": None, "relay_lease_token_type": "API_KEY"},
+            {"relay_enabled": 1},
+            {"relay_enabled": "true"},
+        ],
+    )
+    async def test_gateway_with_relay_off_never_imports_provider(self, monkeypatch, tunnel) -> None:
         import sys
 
         from kiro_crew.dashboard import server
 
-        cfg = _cfg(relay_enabled=relay_enabled)
+        cfg = _cfg(**tunnel)
         set_context(build_default_context(cfg))
         monkeypatch.setitem(sys.modules, "kiro_crew.relay_client.provider", None)
         await server._start_aea_tunnel({}, MagicMock(), cfg, 0)
@@ -563,9 +670,12 @@ def test_composing_with_the_relay_off_never_imports_the_relay_client(monkeypatch
 
     # An entry of None makes any import of the module raise ImportError.
     monkeypatch.setitem(sys.modules, "kiro_crew.relay_client.provider", None)
-    assert type(build_default_context(KiroCrewConfig()).tunnel) is DefaultTunnelProvider
-    with pytest.raises(ImportError):
-        build_default_context(_cfg(relay_enabled=True))
+    assert type(build_default_context(_cfg(relay_enabled=False)).tunnel) is DefaultTunnelProvider
+    # Relay on composes without the import too; the first start loads it.
+    for cfg in (_cfg(relay_enabled=True), _cfg()):
+        tunnel = build_default_context(cfg).tunnel
+        with pytest.raises(ImportError):
+            tunnel.status_snapshot()
 
 
 def _lock_tunnel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -597,7 +707,9 @@ class TestTheRelaySwitch:
         from kiro_crew.edition_locks import relay_selected
 
         assert relay_selected(_cfg(relay_enabled=True)) is True
-        assert relay_selected(_cfg()) is False
+        assert relay_selected(_cfg(relay_enabled=False)) is False
+        # Unset on a personal sign-in hosts by default.
+        assert relay_selected(_cfg()) is True
         # A stand-in config answers every attribute truthily, and a config with no
         # tunnel section has no switch at all.
         assert relay_selected(MagicMock()) is False
@@ -633,7 +745,7 @@ class TestTheRelaySwitch:
         from kiro_crew.dashboard import server
 
         cfg = _cfg(relay_enabled=True)
-        set_context(build_default_context(KiroCrewConfig()))
+        set_context(build_default_context(_cfg(relay_enabled=False)))
         _lock_tunnel(monkeypatch)
         monkeypatch.setitem(sys.modules, "kiro_crew.relay_client.provider", None)
         await server._start_aea_tunnel({}, MagicMock(), cfg, 0)

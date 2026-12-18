@@ -5,14 +5,25 @@
  */
 
 import type { ClientTransport } from './transport'
+import { TAB_ID } from '../tabId'
+
+/** The app macOS holds responsible for the grants: a kind and a display name.
+ * `kind` is one of `unknown`, `self`, `this_app`, `program`, `terminal` and
+ * `other_app`; `self` names no holder (macOS answers it for a background service
+ * and after the starting app quit alike), and its `name` is the app to reopen. */
+export interface ComputerUseResponsibleApp {
+  kind: string
+  name: string
+}
 
 /** ADVISORY macOS permission rows. Never a gate — macOS attributes a TCC grant
- * to the responsible parent process, so `missing` can coexist with a working
- * capture, and `unknown` means the probe could not be run. */
+ * to the process it holds responsible, so `missing` can coexist with a working
+ * capture, and `unknown` means the probe could not be run. The payload's
+ * `responsible_hint` is always empty and is not read. */
 export interface ComputerUsePermissions {
   accessibility: string
   screen_recording: string
-  responsible_hint: string
+  responsible: ComputerUseResponsibleApp
 }
 
 /** Computer-use config as returned by GET /api/computer-use/config.
@@ -26,6 +37,8 @@ export interface ComputerUseConfigData {
   enabled: boolean
   /** True when this build ignores the local opt-in (LTS); the enable is greyed out. */
   locked_by_policy?: boolean
+  /** True when no policy term can lift that lock (LTS, no enterprise term). */
+  locked_by_edition?: boolean
   supported: boolean
   platform: string
   reason: string
@@ -35,10 +48,16 @@ export interface ComputerUseConfigData {
   attach_screenshot: boolean
   screenshot_max_px: number
   screenshot_jpeg_quality: number
-  /** Draw a visible cursor gliding to each real-pointer target. macOS only. */
+  /** Draw a visible cursor gliding to each real-pointer target. macOS and Windows. */
   cursor_motion: boolean
-  /** False off macOS, where there is no overlay to draw — the row is hidden. */
+  /** The owner's live view of the window the agent drives (`computer_use.live`). */
+  live: ComputerUseLiveSetting
+  /** False off macOS and Windows, where there is no overlay to draw: the row is hidden. */
   cursor_motion_supported: boolean
+  /** Keep the screen awake while Computer Use acts. Owner-only, default off. */
+  keep_screen_awake: boolean
+  /** True when a policy pins `capabilities.keep_screen_awake` off: the toggle is locked. */
+  keep_screen_awake_locked_by_policy?: boolean
   allowed_apps: string[]
   extra_denied_apps: string[]
   /** Non-empty ONLY when the keystone's policy could not be parsed. The two lists
@@ -57,6 +76,14 @@ export interface ComputerUseConfigData {
   agent_spec_rewritten?: boolean
 }
 
+/** `computer_use.live`: a display preference in `config.json`, never an enable. */
+export interface ComputerUseLiveSetting {
+  enabled: boolean
+  /** Frames a second at most; one of `max_fps_choices`. */
+  max_fps: number
+  max_fps_choices: number[]
+}
+
 /** Writable computer-use fields sent to PUT /api/computer-use/config. */
 export interface ComputerUseConfigSave {
   enabled: boolean
@@ -67,17 +94,112 @@ export interface ComputerUseConfigSave {
   screenshot_max_px: number
   screenshot_jpeg_quality: number
   cursor_motion: boolean
+  /** Merged key by key into `computer_use.live`, so either field may be sent alone. */
+  live: Partial<Pick<ComputerUseLiveSetting, 'enabled' | 'max_fps'>>
+  keep_screen_awake: boolean
   allowed_apps: string[]
   extra_denied_apps: string[]
 }
 
-export function createBrowserAndComputerUseEndpoints({ get, put, j }: ClientTransport) {
+/** The answer to a live view visibility post. `session_key` is the gateway's own
+ *  spelling of the session, which every live frame and state event carries. */
+export interface ComputerUseLiveVisibility {
+  ok: true
+  session_key: string
+  visible: boolean
+  /** Seconds between the visible posts that keep the stream running. */
+  heartbeat_s: number
+}
+
+/** A refused visibility post (403 or 404) and the gateway's `code`, '' when unreadable. */
+export interface ComputerUseLiveRefusal {
+  ok: false
+  code: string
+}
+
+/** Wire states of the setup document, as `GET /api/computer-use/setup` names them.
+ *  The handler maps anything outside this list to `error`. */
+export type ComputerUseSetupState =
+  | 'disabled'
+  | 'not_configured'
+  | 'installing'
+  | 'install_failed'
+  | 'validating'
+  | 'ready'
+  | 'temporarily_unavailable'
+  | 'unsupported'
+  | 'error'
+
+/** Actions `POST /api/computer-use/setup` accepts. None of them turns the feature
+ *  on: that stays the keystone enable behind `PUT /api/computer-use/config`. */
+export type ComputerUseSetupAction = 'install' | 'verify' | 'restart_driver' | 'reset' | 'use_builtin_driver'
+
+export interface ComputerUseSetupStep {
+  id: 'install' | 'session' | 'verify' | 'ready'
+  status: 'done' | 'current' | 'pending' | 'failed' | 'not_applicable'
+}
+
+/** Why macOS refused the session: nobody at the login window, another user at
+ *  the Mac, or a process outside the Mac's desktop session. */
+export type ComputerUseSessionCause = 'nobody_signed_in' | 'other_user_at_console' | 'outside_window_server'
+
+/** The setup document. Every key is always present (the handler fills absent
+ *  ones), so the UI never guards a missing branch. It carries no macOS grant
+ *  readings: those are `ComputerUseConfigData.permissions`, probed out of process. */
+export interface ComputerUseSetupDoc {
+  state: ComputerUseSetupState
+  platform: 'macos' | 'windows' | 'linux' | 'unknown'
+  driver: { kind: 'upstream' | 'native' | 'none'; version: string; installed: boolean; healthy: boolean }
+  /** `cause` says why a session was refused, from a closed set ("" otherwise). */
+  session: { kind: 'x11' | 'wayland' | 'windows_interactive' | 'session0' | 'aqua' | 'none'; detail: string; cause: ComputerUseSessionCause | '' }
+  capabilities: {
+    observe_tree: boolean
+    screenshot: boolean
+    background_input: boolean
+    foreground_input: boolean
+    window_capture: boolean
+  }
+  /** Plain sentences from the backend, shown as they are. */
+  limitations: string[]
+  steps: ComputerUseSetupStep[]
+  /** One plain sentence saying what the user should do next, or empty. */
+  user_action: string
+  progress: { last_step: string }
+  /** What is wrong now (failure states only); null otherwise. Failure reasons
+   *  never travel in `limitations`, which holds standing platform limits. */
+  problem?: { code: string; message: string; recoverable: boolean } | null
+  /** How the system stopped the upstream driver at launch ("" when it did not). */
+  blocked?: string
+}
+
+export function createBrowserAndComputerUseEndpoints({ get, put, post, j }: ClientTransport) {
   const hostAutomation = {
     // Computer use (desktop automation). The PUT returns the refreshed snapshot so
     // the panel re-renders from server truth rather than its optimistic guess.
     getComputerUseConfig: () => get('/api/computer-use/config').then(j) as Promise<ComputerUseConfigData>,
     saveComputerUseConfig: (body: Partial<ComputerUseConfigSave>) =>
       put('/api/computer-use/config', body).then(j) as Promise<ComputerUseConfigData>,
+    // The setup document. Each POST runs one step and answers with the document
+    // that step left behind, so the dialog renders from server truth.
+    getComputerUseSetup: () => get('/api/computer-use/setup').then(j) as Promise<ComputerUseSetupDoc>,
+    runComputerUseSetupAction: (action: ComputerUseSetupAction) =>
+      post('/api/computer-use/setup', { action }).then(j) as Promise<ComputerUseSetupDoc>,
+    // The owner's live view, posted under this tab's own id so one tab closing leaves
+    // another watching. A refusal (403: the view or Computer Use is off, or the caller
+    // is not the owner; 404: no such session) comes back with its code, not as an
+    // error, because the panel keeps showing the relayed screenshots then.
+    computerUseLiveVisibility: async (sessionKey: string, visible: boolean): Promise<ComputerUseLiveVisibility | ComputerUseLiveRefusal> => {
+      const r = await post('/api/computer-use/live/visibility', { session_key: sessionKey, visible, client: TAB_ID })
+      if (r.status === 403 || r.status === 404) {
+        const body: unknown = await r.json().catch(() => null)
+        const code = body && typeof body === 'object' ? (body as { code?: unknown }).code : undefined
+        return { ok: false, code: typeof code === 'string' ? code : '' }
+      }
+      return await j(r) as ComputerUseLiveVisibility
+    },
+    /** The panel painted frame `seq` of `stream`; the gateway sends the next one after this. */
+    computerUseLiveAck: (sessionKey: string, stream: string, seq: number) =>
+      post('/api/computer-use/live/ack', { session_key: sessionKey, stream, seq }).then(j) as Promise<{ ok: boolean; acked: boolean }>,
   }
 
   return { hostAutomation }

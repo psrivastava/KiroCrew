@@ -3,8 +3,9 @@ import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, t
 import type { ComposerDraftStore } from '../../../chat-core/composer/draftStore'
 import { clearDictated, isDictated, noteComposerEdit } from '../../../chat-core/composer/dictationProvenance'
 import type { RootState } from '../../../store'
-import { DRAFT_SAVE_DEBOUNCE_MS, loadDrafts, saveDrafts as persistDrafts, setDraft, appendTypedText, mergeIntoDraft, typedDuringCreate } from '../../../utils/chatDrafts'
-import { registerMainComposer } from '../../../utils/composerRestore'
+import { DRAFT_SAVE_DEBOUNCE_MS, loadDrafts, saveDrafts as persistDrafts, setDraft, appendTypedText, typedDuringCreate } from '../../../utils/chatDrafts'
+import { joinDraft, registerMainComposer } from '../../../utils/composerRestore'
+import { noteComposerDraftPresence } from '../../../utils/composerDraftPresence'
 import { loadFileDrafts, saveFileDrafts as persistFileDrafts, setFileDraft } from '../../../utils/chatFileDrafts'
 import { loadFileTokenDrafts, saveFileTokenDrafts as persistFileTokenDrafts } from '../../../utils/chatFileTokenDrafts'
 import { loadPasteDrafts, savePasteDrafts as persistPasteDrafts, setPasteDraft } from '../../../utils/chatPasteDrafts'
@@ -15,6 +16,7 @@ import { onSlotUploadFailureHeld, takeSlotUploadFailure } from '../../../utils/s
 import type { SessionRef } from '../../../utils/sessionRefs'
 import type { useKnowledgeFetch } from '../useKnowledgeFetch'
 import type { ComposerStaging } from './composerStaging'
+import { safeGetSessionItem } from '../../../utils/safeStorage'
 
 /**
  * Per-slot composer drafts: the four stores (text, staged files, collapsed
@@ -180,7 +182,7 @@ export function useComposerDraftLifecycle({
   const onComposerDraftCommit = useCallback((text: string) => {
     inputRef.current = text
     const s = composerSlotRef.current
-    if (s) { setDraft(drafts.current, s, text); saveDraftsDebounced() }
+    if (s) { setDraft(drafts.current, s, text); noteComposerDraftPresence(s, text); saveDraftsDebounced() }
     // Keyed exactly like the draft above: an emptied composer holds no dictated
     // words, so the slot's next message starts unmarked.
     noteComposerEdit(s, text)
@@ -289,7 +291,7 @@ export function useComposerDraftLifecycle({
     // gone once it shows a chat, unless the carry above moved it, so its
     // dictation record goes too.
     if (prevSlotVal === null && activeSlot !== null) clearDictated(null)
-    const raw = sessionStorage.getItem(PREFILL_STORAGE_KEY)
+    const raw = safeGetSessionItem(PREFILL_STORAGE_KEY)
     const storedDraft = activeSlot ? drafts.current[activeSlot] ?? '' : ''
     const draftFallback = carried !== null ? appendTypedText(storedDraft, carried) : storedDraft
     // What this switch put in the composer, for the create-carry re-arm below.
@@ -404,17 +406,27 @@ export function useComposerDraftLifecycle({
       if (prevSlot.current) setSessionRefDraft(sessionRefDrafts.current, prevSlot.current, pendingSessionsRef.current)
       flushDrafts()
     }
+    // pagehide too: a frame its host removes (a relayed pane evicted or
+    // reconnected) gets no beforeunload, only pagehide.
     window.addEventListener('beforeunload', h)
-    return () => window.removeEventListener('beforeunload', h)
+    window.addEventListener('pagehide', h)
+    return () => {
+      window.removeEventListener('beforeunload', h)
+      window.removeEventListener('pagehide', h)
+    }
   }, [flushDrafts, prevSlot, drafts, inputRef, fileDrafts, pendingFilesRef, pasteDrafts, pasteBlocksRef, sessionRefDrafts, pendingSessionsRef])
   // Answers a retired question card hands back land in this composer or in that slot's stored draft.
-  useEffect(() => registerMainComposer((slot, text, showingOnly) => {
-    if (slot === composerSlotRef.current) { setInput(prev => mergeIntoDraft(prev, text)); return true }
+  // Off screen it counts only once the text draft is stored: on a failed save the
+  // in-memory draft is put back, so `keepInComposer` holds the text without a copy here.
+  useEffect(() => registerMainComposer((slot, text, showingOnly, place) => {
+    if (slot === composerSlotRef.current) { setInput(prev => joinDraft(place, prev, text)); return true }
     if (showingOnly) return false
-    setDraft(drafts.current, slot, mergeIntoDraft(drafts.current[slot], text))
-    saveDraftsDebounced()
-    return true
-  }), [composerSlotRef, setInput, drafts, saveDraftsDebounced])
+    const before = drafts.current[slot] ?? ''
+    setDraft(drafts.current, slot, joinDraft(place, before, text))
+    if (persistDrafts(drafts.current)) return true
+    setDraft(drafts.current, slot, before)
+    return false
+  }), [composerSlotRef, setInput, drafts])
   return { reconcileFileChipsRef, onComposerDraftCommit, noCarryCreateIdsRef }
 }
 

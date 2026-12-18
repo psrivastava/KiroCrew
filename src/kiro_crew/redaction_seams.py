@@ -77,6 +77,7 @@ OUTPUT_SEAMS: Mapping[str, str] = MappingProxyType(
             "dashboard's send and update handlers, a Slack code channel's display sink "
             "(slack.code_channels.surface.display_text: its wrap-up, pickers and cards) and "
             "a channel file upload's comment or caption (dashboard.file_api.channel_upload), "
+            "an app's own Slack posts and edits (apps.slack_sdk._scrub, ctx.slack), "
             "and the channel sinks themselves, so a post made inside another seam (the "
             "owner's chat turn) is still a channel post: every MessagingTransport's sends "
             "(messaging.transport), the Slack renderers (slack.format.render_for_slack, "
@@ -147,6 +148,7 @@ SEAM_SITES: Mapping[str, tuple[str, ...]] = MappingProxyType(
         ),
         TRANSCRIPT: ("dashboard/slot_persistence/message_entries.py",),
         CHANNELS: (
+            "apps/slack_sdk.py",
             "dashboard/chat_turn/recipient.py",
             "dashboard/chat_turn/tool_rows.py",
             "dashboard/file_api/channel_upload.py",
@@ -191,12 +193,28 @@ ALWAYS_REDACTED: tuple[str, ...] = (
 #: context that no seam reaches.
 ALWAYS_REDACTED_SITES: Mapping[str, str] = MappingProxyType(
     {
+        "apps/app_redaction.py": (
+            "redacted_for_app: the output of a gh command the gateway ran for an app, the "
+            "reply an app's agent turn hands back, a pooled turn's tool title and a pull "
+            "request an app reads through ctx.source go to the app's own code, never the "
+            "owner alone"
+        ),
+        "apps/workflows_sdk.py": (
+            "_redacted_snapshot and _redacted_text: a run an app started, and a refused "
+            "start's reason, go to the app's own code, never the owner alone"
+        ),
         "dashboard/chat_turn/segment_flush.py": (
             "_log_glued_footer_text: the SEL preview of text glued after an options footer; "
             "the security event log stays redacted"
         ),
         "dashboard/chat_turn/turn_spec_hooks.py": (
             "_turn_stop_hook builds the Stop hook payload: a hook is a sink no seam lists"
+        ),
+        "dashboard/engine_subagent_cards.py": (
+            "cut_unsplit: decides whether a display cut of a KAS engine sub-agent's text "
+            "splits a credential, and stores the text masked only then; the owner's view "
+            "is as written in every other case, and every other reader's pass runs after "
+            "the cut"
         ),
         "dashboard/file_api/channel_upload.py": (
             "_gate_upload_file decides whether a file, by its name or its text, may leave "
@@ -211,6 +229,10 @@ ALWAYS_REDACTED_SITES: Mapping[str, str] = MappingProxyType(
             "_stream_safe: the live log stream and its ring replay reach every dashboard-user "
             "socket, a relayed teammate's and a log-scoped app's among them"
         ),
+        "dashboard/instance_pane_body_redaction.py": (
+            "redact_body: a text or JSON body a remote crew returns through the pane relay "
+            "goes to a capability holder's browser, never the remote owner alone"
+        ),
         "dashboard/redaction_audience.py": (
             "for_socket, SseEvents and redaction_audience_middleware: what a socket, a chat "
             "SSE stream or an HTTP request the owner does not alone read receives is redacted "
@@ -220,6 +242,10 @@ ALWAYS_REDACTED_SITES: Mapping[str, str] = MappingProxyType(
             "_serialize: a shared slot list pass for any audience whose redaction does not "
             "stand down runs in full, since a trailing pass runs in its first caller's "
             "context and a teammate who joined it reads the same rows"
+        ),
+        "hook_runtime/hook_dispatch.py": (
+            "hook_tool_input builds the PreToolUse payload's tool_input: a hook is a sink "
+            "no seam lists"
         ),
         "platform/context.py": (
             "_scan_verdict: the upload gates' content scans decide whether a file may leave; "
@@ -257,6 +283,10 @@ ALWAYS_REDACTED_SITES: Mapping[str, str] = MappingProxyType(
             "_run_apply_child: the boot-time update output is cut to its tail after the pass "
             "and stored for the dashboard's update notice, so a skipped pass would keep a "
             "fragment"
+        ),
+        "workflows/agent_exec.py": (
+            "step_on_event fills a workflow step's kept transcript, which a teammate reads and "
+            "whose bound cuts it after the pass, so a skipped pass would keep a fragment"
         ),
     }
 )

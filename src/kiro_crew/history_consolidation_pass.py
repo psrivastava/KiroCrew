@@ -60,6 +60,7 @@ from kiro_crew.history_consolidation_memory import (
 )
 from kiro_crew.history_consolidation_span import (
     _CONSOLIDATION_BUSY,
+    _CONSOLIDATION_DEFERRED,
     _CONSOLIDATION_EMPTY,
     _CONSOLIDATION_MAX_HEAD_SLICES,
     _CONSOLIDATION_REFUSED,
@@ -82,7 +83,6 @@ from kiro_crew.history_consolidation_span import (
     _RunCommitState,
     _slice_head_for_budget,
 )
-from kiro_crew.history_projection import DISPLAY_ONLY_ROLES
 from kiro_crew.lesson_validation import LESSON_APPLIES_INSTRUCTION
 from kiro_crew.llm_helpers import ToolApprovalPolicy, background_turn
 from kiro_crew.vector_memory_constants import (
@@ -109,6 +109,7 @@ async def _consolidate(
     include_history: bool = True,
     *,
     prefs_window: PrefsWindow | None = None,
+    defer_unattended: bool = False,
 ) -> _ConsolidationRefusedSentinel | None:
     """Run LLM consolidation for a session.
 
@@ -123,9 +124,14 @@ async def _consolidate(
     against one instance. A changed source remains pending rather than consuming
     the failure/abandon budget of a different span.
 
-    *prefs_window* is the preference-only caller's in-memory window: the pass
+    *prefs_window* is the preference-only caller's window: the pass
     prompts from its ``start`` and records the absolute count it covered in its
     ``end`` (see :class:`PrefsWindow`). Ignored by a history pass.
+
+    *defer_unattended* is set by the automatic entry points only: with
+    ``memory.defer_unattended_consolidation`` on, a span no person sent a row of
+    returns :data:`_CONSOLIDATION_DEFERRED` before anything is prompted
+    (:mod:`kiro_crew.consolidation_defer`).
     """
     # Every store pass below runs on the background memory pool (mc-membg), so a
     # backlog of consolidations never holds an mc-embed worker a turn needs.
@@ -170,6 +176,15 @@ async def _consolidate(
     # The output being published, named in the warning when a later hold is
     # refused after an earlier output committed (see the Withheld arm below).
     stage = "publication"
+    # The pass's member model calls (extraction, kind labels, lesson quotes) share
+    # one engine process, retired in the finally below. Function-local: a
+    # module-level name here would join the facade's served surface.
+    from kiro_crew.llm_helpers import (
+        begin_member_consolidation_pass,
+        end_member_consolidation_pass,
+    )
+
+    member_pass = begin_member_consolidation_pass()
     try:
         # Persistence global switch, checked here as well as in the automatic
         # entry points so the manual triggers (POST /api/memory/consolidate,
@@ -247,11 +262,41 @@ async def _consolidate(
         # rows a restricted line governs ever reach the prompt below.
         # The lease is re-checked under the same lock hold, so the span
         # read here is one this pass still owns.
+        #
+        # Only the rows this pass can use are decoded. A pass prompts one
+        # budget-sized chunk (``_consolidation_chunk``), so the read stops a few
+        # rows past the first row that does not fit; a prefs-only pass starts
+        # at its own window. A long unconsolidated tail (a channel member's
+        # transcript can carry 70 000+ rows) is then never held whole. The one
+        # rule that reads the whole span, the unattended-deferral check, only
+        # applies to a span shorter than ``DEFER_MAX_ROWS``, so that span is
+        # read whole.
+        from kiro_crew.consolidation_defer import DEFER_MAX_ROWS
+        from kiro_crew.consolidation_defer import configured as _defer_configured
+
+        def _window_complete(rows: list[dict]) -> bool:
+            # More than a few rows past the chunk: the chunk cannot change.
+            return len(rows) - len(_consolidation_chunk(rows)) > 32
+
+        def _plan(offset: int, total: int, generation: int):
+            start = offset
+            if (
+                not include_history
+                and prefs_window is not None
+                and prefs_window.generation in (None, generation)
+            ):
+                start = offset + min(max(0, prefs_window.start - offset), total - offset)
+            if defer_unattended and total - start < DEFER_MAX_ROWS and _defer_configured():
+                return start, None
+            return start, _window_complete
+
         def leased_snapshot():
             with self._log.locked_stems(transcript_lock_stems(key)):
                 if lease is None or not self._lease_is_current(key, lease):
                     raise _LeaseLostMidRun(key)
-                return self._log.snapshot_for_consolidation(key, withhold_restricted=True)
+                return self._log.snapshot_for_consolidation(
+                    key, withhold_restricted=True, plan=_plan
+                )
 
         try:
             (
@@ -262,15 +307,36 @@ async def _consolidate(
             ) = await asyncio.to_thread(leased_snapshot)
         except TranscriptWithheld:
             return _CONSOLIDATION_REFUSED
+        # A bounded read says where its rows sit; a plain list (an unbounded
+        # reader) is the whole tail from the marker.
+        # Function-local: a module-level name here would join the facade's surface.
+        from kiro_crew.history_marker import ConsolidationRows
+
+        if isinstance(unconsolidated, ConsolidationRows):
+            window_start = unconsolidated.start
+            offset = unconsolidated.offset
+        else:
+            window_start = offset = total - len(unconsolidated)
+            if (
+                not include_history
+                and prefs_window is not None
+                and prefs_window.generation in (None, generation_at_snapshot)
+            ):
+                skip = min(max(0, prefs_window.start - offset), len(unconsolidated))
+                unconsolidated = unconsolidated[skip:]
+                window_start = offset + skip
+        # ``unconsolidated`` holds rows ``[window_start, window_start + n)``;
+        # ``window_start`` is the marker except for a prefs-only pass.
         # Transcript caches may share nested message dictionaries with an
         # editor. Freeze the submitted evidence before awaiting the model.
-        unconsolidated = copy.deepcopy(unconsolidated)
+        unconsolidated = copy.deepcopy(list(unconsolidated))
+        reached_total = window_start + len(unconsolidated) >= total
         if not include_history and prefs_window is not None:
             # Covered unless the span below is narrower. Every None return
             # before it has nothing left to prompt.
             prefs_window.end = total
             prefs_window.snapshot_generation = generation_at_snapshot
-        if not unconsolidated:
+        if offset >= total:
             if key in self._seeded_keys:  # a finished seed stops being re-read
                 self._forget_key(key)
             return None
@@ -315,7 +381,6 @@ async def _consolidate(
         # the same lock hold — no second read that a concurrent rotation could
         # land between. A failure charge stamped with these values describes
         # what the turn attempted even if the file changed underneath it.
-        offset = total - len(unconsolidated)
         # Bound what this pass prompts, and mark exactly that. History
         # consolidation owns a durable marker, so a bounded prompt is only
         # safe if the marker follows the prompt rather than the snapshot:
@@ -323,8 +388,8 @@ async def _consolidate(
         # loss the bound exists to prevent, just moved.
         #
         # A prefs-only pass is bounded the same way, against its own window:
-        # it has no durable marker, only the threshold caller's in-memory
-        # offset, so it starts there (``prefs_window.start``), prompts the
+        # it does not move the history marker, only the threshold caller's
+        # own offset, so it starts there (``prefs_window.start``), prompts the
         # OLDEST budget-sized chunk, and reports the count it covered back
         # through ``prefs_window.end``. The caller advances to that count,
         # never to the snapshot total, so the rest of the window is prompted
@@ -343,13 +408,30 @@ async def _consolidate(
                 None,
                 generation_at_snapshot,
             ):
-                prefs_skip = min(max(0, prefs_window.start - offset), len(unconsolidated))
-            prefs_rows = unconsolidated[prefs_skip:]
+                prefs_skip = window_start - offset
+            prefs_rows = unconsolidated
             if not _prompt_rows(prefs_rows):
                 # The window holds display-only rows at most: nothing to learn,
                 # and the window is covered (``end`` is already ``total``).
                 return None
             chunk = _consolidation_chunk(prefs_rows)
+        # Every refusal above comes first; nothing before this line can bill a
+        # turn. The rows read are all this pass would prompt (the whole durable
+        # span, or the prefs window), not only the first budget-sized chunk.
+        if defer_unattended:
+            # Function-local: a module-level name here would join the facade's surface.
+            from kiro_crew.consolidation_defer import defer_unattended_span
+
+            # A window that stops short of the total is a span of at least
+            # ``DEFER_MAX_ROWS`` rows (or deferral is off): never deferred.
+            span_rows = unconsolidated
+            if reached_total and defer_unattended_span(key, span_rows):
+                self._logger.info(
+                    "consolidation deferred for %s: %d row(s), none sent by a person",
+                    key,
+                    len(span_rows),
+                )
+                return _CONSOLIDATION_DEFERRED
         # A prefs-only chunk that is one message larger than the budget is
         # prompted as that message's first budget-sized slice. Whole, it
         # breaks the bound; refused, it wedges the window behind it. The
@@ -472,18 +554,17 @@ async def _consolidate(
                 sub_offset_prompted,
                 sub_slice_is_last,
             ) = _slice_head_for_budget(prompt_rows[0], sub_offset_at_snapshot)
-            # Keep the display-only rows in the span's prompted extent: the
+            # Keep the unrendered rows in the span's prompted extent: the
             # marker must advance past them with the head on the final slice,
-            # or they would be re-counted into the next chunk forever. Rebuild
-            # the chunk as the display-only rows in their original order with
-            # the single rendered head replaced by its slice.
-            chunk = [
-                sliced_head if m is prompt_rows[0] else m
-                for m in chunk
-                if m is prompt_rows[0] or m.get("role") in DISPLAY_ONLY_ROLES
-            ]
+            # or they would be re-counted into the next chunk forever. Every
+            # row beside the head is one ``_prompt_rows`` leaves out (a
+            # display-only row or a warm task brief row), so rebuild the chunk
+            # as all of them in their original order with the single rendered
+            # head replaced by its slice. Dropping a brief row here would land
+            # the final slice's marker on the head and slice it all again.
+            chunk = [sliced_head if m is prompt_rows[0] else m for m in chunk]
             # The message marker advances past the WHOLE chunk prefix (head
-            # plus the display-only rows carried with it) ONLY on the final
+            # plus the unrendered rows carried with it) ONLY on the final
             # slice; a non-final slice leaves it at ``offset`` and records
             # progress through the sub-offset. ``sub_prompted`` carries the
             # char offset this slice reached so the retry accounting can tell
@@ -536,7 +617,11 @@ async def _consolidate(
                     latest_generation,
                     latest_sub_offset,
                 ) = await asyncio.to_thread(
-                    self._log.snapshot_for_consolidation, key, withhold_restricted=True
+                    lambda: self._log.snapshot_for_consolidation(
+                        key,
+                        withhold_restricted=True,
+                        recheck=(window_start, len(unconsolidated), total),
+                    )
                 )
             except TranscriptWithheld:
                 self._logger.info(
@@ -545,11 +630,23 @@ async def _consolidate(
                     key,
                 )
                 return _CONSOLIDATION_REFUSED
+            latest_window: list[dict] | None
+            if isinstance(latest, ConsolidationRows) and latest.appended is not None:
+                latest_offset = latest.offset
+                latest_window = list(latest)
+                latest_appended = latest.appended
+            else:
+                # A plain list is the whole tail from the marker.
+                latest_offset = latest_total - len(latest)
+                lo = window_start - latest_offset
+                latest_window = latest[lo : lo + len(unconsolidated)] if lo >= 0 else None
+                latest_appended = latest[max(0, total - latest_offset) :]
             if (
                 latest_generation != generation_at_snapshot
                 or latest_total < total
-                or latest[: len(unconsolidated)] != unconsolidated
-                or any(row.get("role") == "user" for row in latest[len(unconsolidated) :])
+                or latest_offset != offset
+                or latest_window != unconsolidated
+                or any(row.get("role") == "user" for row in latest_appended)
                 # A sub-slice this run read started at ``sub_offset_at_snapshot``.
                 # If the durable sub-offset moved while the model was thinking
                 # (another process extracted an earlier slice of the same head),
@@ -730,7 +827,7 @@ async def _consolidate(
             keys.append(
                 '"history_entry": A concise paragraph (2-5 sentences) summarizing '
                 "what happened. Use local time [YYYY-MM-DD HH:MM]. Focus on "
-                "decisions, outcomes, facts. Use user's real name if known. "
+                "decisions, outcomes, facts. "
                 "If nothing worth remembering happened (no decision, outcome or "
                 'fact), return an empty string "" and never a placeholder such as '
                 '"No substantive conversation occurred". A scheduled or automated '
@@ -744,6 +841,7 @@ async def _consolidate(
         # operator's semantic table and let its consolidation turn delete it.
         has_vector = vector_store is not None
         refused_note: list[dict] = []
+        pref_mode = "off"
         if has_vector and vector_store is not None:
             private_policy = getattr(vector_store, "algorithm_version", "v1") == "v2"
             # Offload: each page of the fetch serializes on the store's _db_lock,
@@ -809,9 +907,9 @@ async def _consolidate(
             semantic_json += _refused_semantic_notice(refused_note)
             # The writers read every key as it was before the model call, but
             # only these fields of it: a correction is verified against all
-            # three, and the V1 writer retires the old ``value_json``. The full
-            # rows, their stored vectors and the entry list the block was cut
-            # from go here, so the model turn does not hold them.
+            # three, and the V1 writer retires the old ``value_json``. The page
+            # rows and the entry list the block was cut from go here, so the
+            # model turn does not hold them.
             semantic_snapshot = {
                 row["key"]: {
                     field: row[field]
@@ -833,27 +931,14 @@ async def _consolidate(
                 if private_policy
                 else '"delete": false}. '
             )
-            from kiro_crew.memory_kind_routing import (
-                MODE_ENFORCE,
-                configured_kind_routing_mode,
-                kind_rules_for,
-            )
+            from kiro_crew import memory_pref_kind_routing as _pref_kinds
+            from kiro_crew.memory_kind_routing import configured_kind_routing_mode
 
+            # The prompt asks for no kind under any mode: enforce labels the items
+            # in one separate call.
             routing_mode = configured_kind_routing_mode()
-            # Only enforce asks for the tag. Under off and shadow the prompt is
-            # today's, word for word; shadow labels the items in a later call.
-            kind_field = (
-                '"kind": "fact" | "event" | "state", ' if routing_mode == MODE_ENFORCE else ""
-            )
-            kind_rules = kind_rules_for(routing_mode)
-            # Only under enforce: in shadow the keys the model writes must stay
-            # what they are today, or the shadow log would not measure today.
-            key_naming = (
-                "Name keys by topic, never by the number of a code change, ticket, "
-                "issue or round. "
-                if routing_mode == MODE_ENFORCE
-                else ""
-            )
+            # Read once, so the prompt and the routing agree; only enforce adds a line.
+            pref_mode = _pref_kinds.configured_mode()
             deletion_policy = (
                 'To propose removal of a stale/invalidated key, set "delete": true. '
                 "Changes to existing values and deletions require owner review; confidence does not authorize overwrites. "
@@ -864,11 +949,11 @@ async def _consolidate(
             keys.append(
                 '"semantic": Array of structured facts to remember long-term. '
                 'Each: {"key": "<dotted.key>", "value": <json_value>, "confidence": 0.0-1.0, '
-                + kind_field
                 + semantic_fields
                 + "Rules: keys must start with pref.*, project.*, or user.* "
                 "(e.g. pref.color, user.favorite_language, project.name). "
-                "confidence 1.0 = user stated, 0.8-0.9 = clearly implied, <0.8 = uncertain (rejected). "
+                + _pref_kinds.prompt_rule_for(pref_mode)
+                + "confidence 1.0 = user stated, 0.8-0.9 = clearly implied, <0.8 = uncertain (rejected). "
                 "value must be a JSON primitive (string, number, boolean) — NOT objects or arrays. "
                 f"Each value is at most {_MAX_CONSOLIDATION_SEMANTIC_VALUE_CHARS} characters: "
                 "a longer one is refused whole, never shortened, so split a long fact into "
@@ -876,8 +961,6 @@ async def _consolidate(
                 "IMPORTANT: Check existing semantic memory above. If a key already covers "
                 "the same topic, UPDATE that key instead of creating a new one. "
                 "Do NOT create near-duplicate keys (e.g. project.x.approach AND project.x.refined). "
-                + key_naming
-                + kind_rules
                 + deletion_policy
                 + f"Max {_MAX_SEMANTIC_PER_CONSOLIDATION} items."
             )
@@ -917,6 +1000,9 @@ async def _consolidate(
         # agree. Only enforce changes the prompt; off and shadow ask today's text.
         from kiro_crew import memory_tier_policy as _tier_policy
 
+        # Local, so the facade serves no constant its owners do not define.
+        from kiro_crew.constants import MAX_SHORT_STRING
+
         tier_mode = _tier_policy.configured_mode() if include_history else _tier_policy.MODE_OFF
         if include_history:
             keys.append(
@@ -936,6 +1022,8 @@ async def _consolidate(
                 "drops the whole lesson. OMIT it when unsure and for anything that "
                 "applies everywhere -- a scoped lesson is withheld outside its "
                 "repository. "
+                f'"rule" and "negative" are each at most {MAX_SHORT_STRING} characters: '
+                "a longer lesson is refused whole, never shortened, so state it briefly. "
                 "Empty [] if no corrections. Skip general preferences. "
                 f"Max {_MAX_LESSONS_PER_CONSOLIDATION} items. "
                 "IMPORTANT: Only extract lessons that the user did NOT explicitly ask "
@@ -950,12 +1038,15 @@ async def _consolidate(
         # whole session is judged as a unit. It is therefore intentionally
         # absent from this consolidation prompt's keys.
 
+        from kiro_crew.consolidation_person_facts import PERSON_FACTS_RULE, drop_unwritten_names
+        from kiro_crew.consolidation_semantic_shape import value_from_value_json
         from kiro_crew.memory_extraction_guidance import configured_guidance_block
 
         numbered = "\n\n".join(f"{i + 1}. {k}" for i, k in enumerate(keys))
         prompt_parts = [
             "You are a memory consolidation agent. Process this conversation "
             f"and return a JSON object with these keys:\n\n{numbered}",
+            f"\n\n## The Person\n{PERSON_FACTS_RULE}",
         ]
         if has_vector:
             prompt_parts.append(f"\n\n## Current Semantic Memory\n{semantic_json}")
@@ -970,6 +1061,12 @@ async def _consolidate(
             prompt_parts.append(f"\n\n## Current Preferences\n{current_prefs or '(empty)'}")
             prompt_parts.append(f"\n\n## Current Projects\n{current_projects or '(empty)'}")
         prompt_parts.append(configured_guidance_block())
+        if has_vector:
+            # A Crew several people use: say who wrote the span, so a `user.*`
+            # fact names its person. Empty on a Crew one person uses.
+            from kiro_crew.shared_crew.speaker import extraction_block
+
+            prompt_parts.append(extraction_block(_prompt_rows(chunk)))
         prompt_parts.append(f"\n\n## Conversation to Process\n{conversation}")
         prompt_parts.append("\n\nRespond with ONLY valid JSON, no markdown fences.")
         prompt = "".join(prompt_parts)
@@ -1032,12 +1129,88 @@ async def _consolidate(
                 return _CONSOLIDATION_REFUSED
             return None
 
-        # A ``lesson.*`` key the model placed in the ``semantic`` array is moved
-        # to ``lessons`` here, once, on the shared result -- before it branches
-        # to the V1 (_write_structured_memory / _save_lessons) and V2
-        # (apply_consolidation) write paths -- so a misfiled lesson gets the
-        # lessons path's dedup and checks instead of a duplicate semantic row.
+        # Once on the shared result, before it branches to the V1 and V2 (apply_consolidation)
+        # write paths: a fact sent as ``value_json`` is read as its ``value``; a misfiled
+        # ``lesson.*`` item moves to ``lessons`` for that path's dedup instead of a duplicate
+        # semantic row; a new name fact no user turn of the span holds is dropped.
+        result = value_from_value_json(result, self._logger)
         result = _reroute_lesson_semantic_keys(result, self._logger)
+        held = frozenset(semantic_snapshot) if has_vector else frozenset()
+        result = drop_unwritten_names(result, _prompt_rows(chunk), self._logger, held)
+
+        # Kind routing's enforce labels: one label call on the fenced items,
+        # before the writes and before the write-boundary check below, so a
+        # transcript that moved during the call still discards the whole pass.
+        # Preference kind routing labels the pref.* / user.* items in its own call:
+        # under enforce here, beside kind routing's; under shadow after the writes.
+        from kiro_crew import memory_kind_routing as _kinds
+        from kiro_crew import memory_pref_kind_routing as _pref_kinds
+
+        label_kw = {"memory_store": store_name} if member_memory else {}
+        pref_routing = _pref_kinds.PrefRouting(result, pref_mode)
+        if vector_store is not None and (
+            routing_mode == _kinds.MODE_ENFORCE or pref_mode == _pref_kinds.MODE_ENFORCE
+        ):
+            unsent: list[_ConsolidationNotDispatched] = []
+
+            async def _label_call(prompt: str) -> object:
+                try:
+                    return await self._call_llm(prompt, session_key=key, **label_kw)
+                except _ConsolidationNotDispatched as exc:
+                    unsent.append(exc)
+                    raise
+
+            kinds_labelled = routing_mode != _kinds.MODE_ENFORCE
+            try:
+                fenced = _withhold_unseen_deletes(result, semantic_visible, None)[0]
+                if not kinds_labelled:
+                    result = await _kinds.label_enforce_kinds(result, fenced, _label_call)
+                    kinds_labelled = True
+                if pref_mode == _pref_kinds.MODE_ENFORCE:
+                    pref_routing = await _pref_kinds.label_pref_kinds(
+                        result, fenced, _label_call, pref_mode
+                    )
+                    result = pref_routing.result
+            except _kinds.KindLabelUnavailable as exc:
+                # Writing unlabelled items would store every status as a fact.
+                if include_history and not unsent and self._next_charge_abandons(key, attempted):
+                    # That charge would abandon the span and every other item with it.
+                    self._logger.warning(
+                        "Consolidation for %s writes the span without its routed items: %s",
+                        key,
+                        exc,
+                    )
+                    if not kinds_labelled:
+                        result = _kinds.without_routed(result, fenced)
+                    if pref_mode == _pref_kinds.MODE_ENFORCE:
+                        result = _pref_kinds.without_routed(result, fenced)
+                else:
+                    self._logger.warning("Consolidation for %s wrote nothing: %s", key, exc)
+                    if not include_history:
+                        return _CONSOLIDATION_EMPTY
+                    if unsent:
+                        # Nothing was billed: back off as the main call does, uncharged.
+                        await self._note_environment_failure(key, str(unsent[0]))
+                        return None
+                    if not await self._note_failed_attempt(key, attempted, str(exc), lease):
+                        return _CONSOLIDATION_REFUSED
+                    return None
+
+        # The lesson quotes: under the tier policy's enforce the answer's quotes are
+        # checked and scored here, before the write-boundary check below, as the
+        # kind labels are; under shadow they come from the quote call after the
+        # writes.
+        lesson_rows = _prompt_rows(chunk)
+        embed = vector_store.embed_lesson if vector_store is not None else None
+        quote_run = None
+        if include_history and _tier_policy.quotes_in_answer(tier_mode):
+            quote_run = await _tier_policy.gather_quotes(
+                result,
+                lesson_rows,
+                ask=None,
+                embed=embed,
+                offload=_run_in_memory_background_pool,
+            )
 
         # A pending model result cannot authorize writes from a deleted or
         # edited transcript, or outrank a newer user turn. Appended assistant
@@ -1055,31 +1228,23 @@ async def _consolidate(
         from kiro_crew.memory_origin_gate import configured_mode as _origin_mode
         from kiro_crew.memory_origin_gate import gate_consolidation_lessons
 
-        origin = gate_consolidation_lessons(
-            result, _prompt_rows(chunk), _origin_mode(), session_key=key
-        )
+        origin = gate_consolidation_lessons(result, lesson_rows, _origin_mode(), session_key=key)
         result = origin.result
+        # The fact origin gate: pref.* / user.* facts and the preferences file, over
+        # the same rows, on the same shared result.
+        from kiro_crew import memory_fact_origin_gate as _fact_gate
+
+        fact_origin = _fact_gate.gate_consolidation_facts(
+            result, _prompt_rows(chunk), _fact_gate.configured_mode(), session_key=key
+        )
+        result = fact_origin.result
         # The lesson tier policy, on the answer the origin gate returned, over the
-        # same rows.
+        # same rows. Shadow's re-run below reads this same answer.
+        tier_input = result
         tier = _tier_policy.apply_tier_policy(
-            result, _prompt_rows(chunk), tier_mode, session_key=key
+            tier_input, lesson_rows, tier_mode, session_key=key, quotes=quote_run
         )
         result = tier.result
-
-        # Kind routing's shadow: the routed items and what the store held for them, read
-        # before any write. Both write paths then run as under off; the items are
-        # labelled once they are done.
-        from kiro_crew import memory_kind_routing as _kinds
-
-        shadow_kinds = None
-        # The mode the prompt was built under, so the prompt and the log agree.
-        if vector_store is not None and routing_mode == _kinds.MODE_SHADOW:
-            fenced, _ = _withhold_unseen_deletes(result, semantic_visible, None)
-            routed = _kinds.route_semantic_by_kind(fenced, _kinds.MODE_SHADOW)
-            if routed.decisions:
-                shadow_kinds = await _run_in_memory_background_pool(
-                    _kinds.capture_prior, vector_store, routed
-                )
 
         if member_memory:
             stage = "member memory"
@@ -1126,9 +1291,10 @@ async def _consolidate(
             # ordinary span that is the prompted message boundary. For a
             # sub-slice the message marker does NOT move (``attempted.prompted``
             # is the unmoved ``offset``), so pass the head's own boundary
-            # (``offset + len(chunk)`` == offset + 1) instead: it clears the
-            # guard, is reproducible on replay, and is never read as the
-            # durable advance — the sub-slice durable advance goes through
+            # (``offset + len(chunk)``: the head plus the unrendered rows
+            # carried with it) instead: it clears the guard, is reproducible
+            # on replay, and is never read as the durable advance — the
+            # sub-slice durable advance goes through
             # ``_advance_history_marker``, not ``source_total``.
             member_source_total = (
                 attempted.offset + len(chunk) if is_sub_slice else attempted.prompted
@@ -1192,7 +1358,7 @@ async def _consolidate(
             self._logger.info(
                 "Consolidated %d of %d unconsolidated messages for %s",
                 len(chunk),
-                len(unconsolidated),
+                total - offset,
                 key,
             )
 
@@ -1322,6 +1488,29 @@ async def _consolidate(
                 commit_state=commit_state,
             )
 
+        # Shadow's quotes: the consolidation prompt asked for none, so once the
+        # writes are done one separate quote call asks for them. Its answer only
+        # re-reads the lessons for the tier log below; nothing is written from it.
+        if (
+            quote_run is None
+            and include_history
+            and tier.loggable
+            and tier.mode == _tier_policy.MODE_SHADOW
+            and vector_store is not None
+            and not _lesson_extraction_disabled()
+        ):
+            quote_kw = {"memory_store": store_name} if member_memory else {}
+            quote_run = await _tier_policy.gather_quotes(
+                tier_input,
+                lesson_rows,
+                ask=lambda prompt: self._call_llm(prompt, session_key=key, **quote_kw),
+                embed=embed,
+                offload=_run_in_memory_background_pool,
+            )
+            tier = _tier_policy.apply_tier_policy(
+                tier_input, lesson_rows, tier.mode, session_key=key, quotes=quote_run
+            )
+
         # The origin gate's log, once the lessons it read reached a writer, under
         # the same hold as every other write of this pass.
         if origin.loggable and vector_store is not None and not _lesson_extraction_disabled():
@@ -1331,10 +1520,45 @@ async def _consolidate(
 
             def _record_origin() -> None:
                 with self._publication_hold_checked(key, commit_state) as publication:
-                    if record_origin_gate(origin_store, origin, session_key=key):
+                    if record_origin_gate(origin_store, origin):
                         publication.mark_committed()
 
             await _run_in_memory_background_pool(_record_origin)
+
+        if fact_origin.loggable and vector_store is not None:
+            fact_store = vector_store
+
+            def _record_fact_origin() -> None:
+                with self._publication_hold_checked(key, commit_state) as publication:
+                    if _fact_gate.record_fact_origin_gate(fact_store, fact_origin):
+                        publication.mark_committed()
+
+            await _run_in_memory_background_pool(_record_fact_origin)
+
+        # Preference kind routing's shadow labels: the writes are done, so one
+        # separate label call only feeds the log below; a failed call logs nothing.
+        # It reads the answer the writers were handed, after every gate above, so an
+        # item another gate held back is neither labelled nor logged.
+        if vector_store is not None and pref_mode == _pref_kinds.MODE_SHADOW:
+            try:
+                pref_routing = await _pref_kinds.label_pref_kinds(
+                    result,
+                    _withhold_unseen_deletes(result, semantic_visible, None)[0],
+                    lambda prompt: self._call_llm(prompt, session_key=key, **label_kw),
+                    pref_mode,
+                )
+            except _kinds.KindLabelUnavailable as exc:
+                self._logger.info("Preference kind routing logged nothing for %s: %s", key, exc)
+        if pref_routing.loggable and vector_store is not None:
+            pref_store = vector_store
+            pref_log = pref_routing
+
+            def _record_pref_kinds() -> None:
+                with self._publication_hold_checked(key, commit_state) as publication:
+                    if _pref_kinds.record_pref_kind_routing(pref_store, pref_log, session_key=key):
+                        publication.mark_committed()
+
+            await _run_in_memory_background_pool(_record_pref_kinds)
 
         if tier.loggable and vector_store is not None and not _lesson_extraction_disabled():
             tier_store = vector_store
@@ -1345,21 +1569,6 @@ async def _consolidate(
                         publication.mark_committed()
 
             await _run_in_memory_background_pool(_record_tier)
-
-        # Kind routing's shadow labels, after the pass's last memory write so the call
-        # widens no write's window: one small call on the items already written,
-        # never the transcript, feeding only the log (memory_kind_routing.log_shadow_kinds).
-        if shadow_kinds is not None and vector_store is not None:
-            stage = "kind labels"
-            store_kw = {"memory_store": store_name} if member_memory else {}
-            await _kinds.log_shadow_kinds(
-                shadow_kinds,
-                vector_store,
-                lambda prompt: self._call_llm(prompt, session_key=key, **store_kw),
-                lambda: self._publication_hold_checked(key, commit_state),
-                f"consolidation:{key}",
-                session_key=key,
-            )
 
         # Auto skill detection — a SEPARATE LLM pass over the full-session
         # window (see _run_skill_detection), not the incremental tail. Runs
@@ -1400,9 +1609,21 @@ async def _consolidate(
                 )
             except Exception:
                 self._logger.debug("Periodic skill lifecycle pass failed", exc_info=True)
+            # The pending queue's TTL needs the same autonomous step, or an expired
+            # candidate leaves only when someone opens the review list. The TTL is
+            # read from config at call time, on the worker thread with the prune.
+            from kiro_crew.config.loader import KiroCrewConfig
+
+            loader = self._skills_loader
+            try:
+                await asyncio.to_thread(
+                    lambda: loader.prune_pending(KiroCrewConfig.load().skills.pending_ttl_days)
+                )
+            except Exception:
+                self._logger.debug("Periodic pending-skill prune failed", exc_info=True)
 
         # Only advance the consolidated offset for history consolidation.
-        # Prefs-only consolidation uses a separate in-memory offset.
+        # Prefs-only consolidation uses a separate offset (``prefs_consolidated``).
         #
         # The marker lands at the end of the PROMPTED prefix, not at the
         # snapshot total: when the budget split the tail, everything past
@@ -1513,34 +1734,40 @@ async def _consolidate(
             await self._note_environment_failure(key, "memory setup failed before the LLM call")
         raise
     finally:
-        self._running.discard(key)
         # First, so a cancellation landing in the awaits below cannot strand
         # the gate and stop every later pass in this process.
         if gate is not None:
             gate.release()
-        if lease_heartbeat is not None:
-            # The heartbeat stops before the release, so a renewal cannot
-            # land after the lease is cleared and race a peer's fresh
-            # acquisition into looking older than it is.
-            lease_heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await lease_heartbeat
-        if lease is not None:
-            # Best effort, and deliberately still attempted while the task is
-            # unwinding under cancellation: an unreleased lease excludes this
-            # session's peers until the ceiling expires, which is the one
-            # outcome worse than a slow release. asyncio.shield keeps the
-            # to_thread call from being cancelled out from under us; if the
-            # loop is already gone the lease is left to the liveness test,
-            # which frees it as soon as this process is.
-            try:
-                await asyncio.shield(
-                    asyncio.to_thread(self._release_consolidation_lease, key, lease)
-                )
-            except Exception:
-                self._logger.debug(
-                    "Consolidation lease release did not complete for %s", key, exc_info=True
-                )
+        try:
+            if lease_heartbeat is not None:
+                # The heartbeat stops before the release, so a renewal cannot
+                # land after the lease is cleared and race a peer's fresh
+                # acquisition into looking older than it is.
+                lease_heartbeat.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await lease_heartbeat
+            if lease is not None:
+                # Best effort, and deliberately still attempted while the task is
+                # unwinding under cancellation: an unreleased lease excludes this
+                # session's peers until the ceiling expires, which is the one
+                # outcome worse than a slow release. asyncio.shield keeps the
+                # to_thread call from being cancelled out from under us; if the
+                # loop is already gone the lease is left to the liveness test,
+                # which frees it as soon as this process is.
+                try:
+                    await asyncio.shield(
+                        asyncio.to_thread(self._release_consolidation_lease, key, lease)
+                    )
+                except Exception:
+                    self._logger.debug(
+                        "Consolidation lease release did not complete for %s", key, exc_info=True
+                    )
+            await end_member_consolidation_pass(self._sessions, member_pass)
+        finally:
+            # Last, in its own finally so a cancellation cannot strand it: the
+            # caller advances ``_prefs_offset`` only after the return, so a key
+            # dropped earlier lets a turn in the gap prompt the same window again.
+            self._running.discard(key)
     return None
 
 
@@ -1557,7 +1784,9 @@ async def _call_llm(
     background session could not be acquired because kiro-cli is missing, not
     logged in, or failing to start — or the provider sent back no text and
     billed nothing, as a throttled provider does once its own retries run out,
-    or the turn failed with ``AcpAuthRequired`` because the login lapsed.
+    or the turn failed with ``AcpAuthRequired`` because the login lapsed, or
+    the provider refused it for a spent allowance or a rate limit (the error's
+    ``usage_limit`` or ``throttle`` tag) before any text streamed.
     Billing that reads zero counts as nothing only on a provider whose
     ``reports_turn_usage`` is True; elsewhere an empty reply is charged.
     That case is signalled separately rather than folded into ``None``
@@ -1586,38 +1815,56 @@ async def _call_llm(
     # the LLM turn. Logged at DEBUG:
     # silent in normal operation, surfaced only when log_level is raised
     # to investigate a consolidation stall.
+    # A refused start of the shared session is host-wide, so it starts one wait for
+    # the whole process instead of one attempt per waiting session. A member
+    # store's pass runs on its own session: it neither starts the wait nor waits.
+    shared = not memory_store
+    gate: Any = contextlib.nullcontext()
+    if shared:
+        gate = getattr(self, "_shared_session_lock", None) or contextlib.nullcontext()
     t_start = _time.monotonic()
     async with contextlib.AsyncExitStack() as stack:
-        try:
-            from kiro_crew.session import CONSOLIDATE_KEY
-
-            client = await stack.enter_async_context(
-                background_turn(
-                    self._sessions,
-                    task="consolidation",
-                    agent="kirocrew-lite",
-                    session_key=CONSOLIDATE_KEY,
-                    # Every job starts on an empty conversation of the same warm
-                    # runtime, so no job's request carries an earlier job's text.
-                    fresh_conversation=True,
-                    # This turn is spent on ONE session's transcript, so its
-                    # cost belongs in that session's log even though the user
-                    # never asked for it. Callers that pass no key -- skill
-                    # detection, the dedupe and merge judges -- are not charged
-                    # to a single session and record nothing.
-                    crew_log_kind="memory_consolidation",
-                    crew_log_session_key=session_key,
-                    **({"memory_store": memory_store} if memory_store else {}),
+        async with gate:
+            if shared and _time.monotonic() < getattr(self, "_shared_session_wait_until", 0.0):
+                self._logger.debug(
+                    "Consolidation skipped its dedicated session: a start was refused "
+                    "less than one backoff window ago"
                 )
-            )
-        except Exception as exc:
-            self._logger.warning(
-                "Consolidation could not acquire its dedicated session "
-                "after %.1fs — nothing was sent",
-                _time.monotonic() - t_start,
-                exc_info=True,
-            )
-            raise _ConsolidationNotDispatched("background session unavailable") from exc
+                raise _ConsolidationNotDispatched("background session unavailable")
+            try:
+                from kiro_crew.session import CONSOLIDATE_KEY
+
+                client = await stack.enter_async_context(
+                    background_turn(
+                        self._sessions,
+                        task="consolidation",
+                        agent="kirocrew-lite",
+                        session_key=CONSOLIDATE_KEY,
+                        # Every job starts on an empty conversation of the same warm
+                        # runtime, so no job's request carries an earlier job's text.
+                        fresh_conversation=True,
+                        # This turn is spent on ONE session's transcript, so its
+                        # cost belongs in that session's log even though the user
+                        # never asked for it. Callers that pass no key -- skill
+                        # detection, the dedupe and merge judges -- are not charged
+                        # to a single session and record nothing.
+                        crew_log_kind="memory_consolidation",
+                        crew_log_session_key=session_key,
+                        **({"memory_store": memory_store} if memory_store else {}),
+                    )
+                )
+            except Exception as exc:
+                if shared:
+                    self._shared_session_wait_until = _time.monotonic() + getattr(
+                        self, "_shared_session_wait_secs", 0.0
+                    )
+                self._logger.warning(
+                    "Consolidation could not acquire its dedicated session "
+                    "after %.1fs — nothing was sent",
+                    _time.monotonic() - t_start,
+                    exc_info=True,
+                )
+                raise _ConsolidationNotDispatched("background session unavailable") from exc
         t_acquired = _time.monotonic()
         wait_s = t_acquired - t_start
         # Function-local: a module-level name here would join the facade's served surface.
@@ -1661,6 +1908,21 @@ async def _call_llm(
             # the provider answered with is still charged.
             signed_out = type(exc).__name__ == "AcpAuthRequired"
             unreachable = getattr(exc, "connection_failure", None) is True
+            # A spent allowance (an overage or usage limit) or a rate limit is the
+            # provider refusing the request, not the span failing: the same span
+            # succeeds once the limit lifts. Backed off without charging the
+            # attempt cap, so a long quota outage abandons no span. Read from the
+            # tags ``acp.transport_errors._raise_acp_error`` sets from the frame.
+            refused_for_quota = (
+                getattr(exc, "usage_limit", None) is True or getattr(exc, "throttle", None) is True
+            )
+            if refused_for_quota and not reply:
+                self._logger.warning(
+                    "LLM consolidation turn refused by the provider's quota or rate "
+                    "limit after %.1fs",
+                    _time.monotonic() - t_start,
+                )
+                raise _ConsolidationNotDispatched("provider quota or rate limit") from exc
             if (
                 (signed_out or unreachable)
                 and not reply
@@ -1690,6 +1952,10 @@ async def _call_llm(
                 exc_info=True,
             )
             return None
+        if shared:
+            # The shared session ran a turn to its end, so it can start: end its wait.
+            # A member's turn proves nothing about it and leaves the wait alone.
+            self._shared_session_wait_until = 0.0
         turn_s = _time.monotonic() - t_acquired
         self._logger.debug(
             "Consolidation LLM turn: wait=%.1fs turn=%.1fs total=%.1fs ok=%s",

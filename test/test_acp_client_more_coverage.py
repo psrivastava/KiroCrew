@@ -27,6 +27,7 @@ from acp_client_more_coverage_helpers import (  # noqa: F401 -- the autouse fixt
 from redaction_structured_cases import aws_secret
 
 import kiro_crew.acp.client as acp_client
+import kiro_crew.acp.client_start as acp_client_start
 import kiro_crew.acp.runtime_process_tree as runtime_process_tree
 from kiro_crew.acp.client import (
     AcpAuthRequired,
@@ -341,8 +342,22 @@ class TestProcessTreeHelpers:
             return b"4242 4243\n"
 
         monkeypatch.setattr(acp_client.subprocess_mod, "check_output", _fake_check_output)
+        monkeypatch.setattr(
+            acp_client.platform_compat, "trusted_system_bin", lambda name: f"/usr/bin/{name}"
+        )
         assert _direct_children(2**30) == [4242, 4243]
-        assert calls and calls[0][:2] == ["pgrep", "-P"]
+        assert calls and calls[0][:2] == ["/usr/bin/pgrep", "-P"]
+
+    def test_direct_children_without_a_system_pgrep_spawns_nothing(self, monkeypatch):
+        """No pgrep in the system directories means no answer, never a PATH lookup."""
+        monkeypatch.setattr(runtime_process_tree, "_CHILDREN_INTERFACE", False)
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            acp_client.subprocess_mod, "check_output", lambda cmd, **kw: calls.append(cmd)
+        )
+        monkeypatch.setattr(acp_client.platform_compat, "trusted_system_bin", lambda name: None)
+        assert _direct_children(2**30) == []
+        assert calls == []
 
     def test_direct_children_swallows_pgrep_failure(self, monkeypatch):
         monkeypatch.setattr(runtime_process_tree, "_CHILDREN_INTERFACE", False)
@@ -715,6 +730,52 @@ class TestEnsureReady:
         assert spawns["n"] == 1, "the refusal was retried with a fresh process"
         assert client._kill_process.await_count == 1
 
+    @pytest.mark.asyncio
+    async def test_held_project_config_refusal_does_not_retry_the_spawn(
+        self, tmp_path, monkeypatch
+    ):
+        """A held opencode/MiMo folder whose project config would run code refuses ONCE.
+
+        ``_spawn`` wraps the gate's ``ProjectConfigConsentRequired`` as the non-retryable
+        ``AcpHeldProjectConfig``; ``ensure_ready`` must fail fast on it, not pay a second
+        ``resolve_spawn`` (sandbox preflight, version probe, config digest, git scan) that
+        reaches the same deterministic refusal. Pins the dedicated arm (G2): deleting it,
+        or moving it below the generic ``AcpError`` handler, would retry the refusal and
+        turn this red. Also pins the wrap -- the raised type is ``AcpHeldProjectConfig``
+        and its cause is the gate's ``ProjectConfigConsentRequired``.
+        """
+        from kiro_crew.agent_sdk.backends import ACP_BACKEND_OPENCODE
+        from kiro_crew.agent_sdk.project_config_gate import ProjectConfigConsentRequired
+
+        client = _client(tmp_path, acp_backend=ACP_BACKEND_OPENCODE)
+        calls = {"resolve_spawn": 0}
+
+        class _RefusingAdapter:
+            async def resolve_spawn(self, _ctx):
+                calls["resolve_spawn"] += 1
+                raise ProjectConfigConsentRequired(
+                    str(tmp_path), ACP_BACKEND_OPENCODE, work_dir=str(tmp_path)
+                )
+
+        # Patch process_adapter_for THROUGH the facade (kiro_crew.acp.client), not on the
+        # client_start owner: it is a mirrored-family name, so a facade patch reaches every
+        # holder (client_start's _spawn included) and its undo restores them all, which a
+        # direct owner patch would not -- pinned by test_facade_mirror_guards.
+        monkeypatch.setattr(acp_client, "process_adapter_for", lambda _b: _RefusingAdapter())
+        monkeypatch.setattr(acp_client_start, "refuse_contested_agent_spec", lambda _a: None)
+        monkeypatch.setattr(client, "_prepare_spawn_workspace", lambda: None)
+        client._cleanup_failed_live_spawn = AsyncMock()
+        client._reset_state = MagicMock()
+
+        with pytest.raises(acp_client_start.AcpHeldProjectConfig) as excinfo:
+            await client.ensure_ready()
+
+        assert calls["resolve_spawn"] == 1, "the held-config refusal was retried"
+        assert isinstance(excinfo.value.__cause__, ProjectConfigConsentRequired)
+        assert excinfo.value.transient is False
+        assert client._cleanup_failed_live_spawn.await_count == 1
+        assert client._reset_state.call_count == 1
+
     def test_sandbox_preflight_translates_the_gate_refusal(self, monkeypatch):
         """The RAW gate exception must not escape the preflight.
 
@@ -773,6 +834,7 @@ class TestEnsureReady:
         client._kill_process = AsyncMock(side_effect=lambda **kw: order.append(f"kill {kw}"))
         client._reset_state = MagicMock(side_effect=lambda: order.append("reset"))
         client._process_tree_confirmed_dead = True
+        client._process = MagicMock()
 
         await client.shutdown()
 
@@ -783,7 +845,9 @@ class TestEnsureReady:
             f"kill {{'force': True, 'exit_grace': {_EOF_EXIT_GRACE_SECS!r}}}",
             "reset",
         ]
-        # A stale confirmation from an earlier kill does not survive into this one.
+        # A stale confirmation from an earlier kill does not survive into a kill of
+        # a live process. (With no process left, the reaping reset's verdict stands:
+        # test_bot_chat_app_stop_confirmation.)
         assert client._process_tree_confirmed_dead is False
 
 

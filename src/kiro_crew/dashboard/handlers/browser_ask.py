@@ -3,7 +3,7 @@
 Three legs, three trust classes:
 
 * :func:`run_ask` -- the ``browser`` op ``ask``, called from ``/api/browser/op``
-  (internal secret) under the op lock and the session's fence, after the tab is
+  (internal secret) under the chat window's lock and the session's fence, after the tab is
   bound and its stream is running. It binds the ask to the page
   (``browser_harness.quick_ask.bind_ask``) and puts it on the card.
 * ``POST /api/browser/ask/poll`` (internal secret, strict path) -- the parked
@@ -107,8 +107,13 @@ def _refused(code: str) -> dict[str, Any]:
     return {"ok": True, "outcome": qa.REFUSED, "code": code}
 
 
-async def run_ask(hub: LiveHub, key: str, args: dict[str, Any]) -> dict[str, Any]:
-    """The ``ask`` op's result: ``{ok, ask_id, expires_at}``, or ``{ok, outcome: refused, code}``."""
+async def run_ask(
+    hub: LiveHub, key: str, args: dict[str, Any], *, own_origins: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    """The ``ask`` op's result: ``{ok, ask_id, expires_at}``, or ``{ok, outcome: refused, code}``.
+
+    *own_origins* is the gateway's live ``allowed_origins``, for the page and frame gate.
+    """
     from kiro_crew.dashboard.handlers.browser_ops import committed_url_allowed
 
     try:
@@ -131,7 +136,7 @@ async def run_ask(hub: LiveHub, key: str, args: dict[str, Any]) -> dict[str, Any
             spec,
             float(getattr(stream, "scale", 1.0) or 1.0),
             getattr(stream, "frames", None),
-            url_allowed=committed_url_allowed,
+            url_allowed=lambda url: committed_url_allowed(url, own_origins),
         )
     except qa.AskError as exc:
         _audit("browser_ask", "refused", exc.code)

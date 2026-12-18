@@ -178,6 +178,44 @@ describe('SecurityPanel — denied commands', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('a fresh snapshot renders a built-in off and the card says rules ship off', async () => {
+    // What the gateway returns before the owner turns anything on: the rule is off,
+    // the pinned one stays on and locked.
+    await renderPanel(
+      snapshot({
+        builtins: [
+          { ...snapshot().builtins[0], enabled: false },
+          snapshot().builtins[1],
+        ],
+        user_added: [],
+        effective_count: 1,
+      }),
+    )
+
+    expect(screen.getByRole('switch', { name: TOGGLE_DESC })).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByRole('switch', { name: PINNED_DESC })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('denied-builtins-ship-off')).toHaveTextContent(
+      i18nT('pages.settings.securityPanel.built_in_rules_ship_off'),
+    )
+    // Turning the off rule on writes enabled=true, with no confirm modal.
+    fireEvent.click(screen.getByRole('switch', { name: TOGGLE_DESC }))
+    await waitFor(() =>
+      expect(api.toggleBuiltinDeniedCommand).toHaveBeenCalledWith(
+        'aws-destructive-cfn-delete-stack',
+        true,
+      ),
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('says in the danger color that YOLO allows unlocked rules and still refuses locked ones', async () => {
+    await renderPanel()
+
+    const hint = screen.getByTestId('denied-yolo-unlocked')
+    expect(hint).toHaveTextContent(i18nT('pages.settings.securityPanel.yolo_skips_unlocked_deny_rules'))
+    expect(hint.className).toContain('text-danger')
+  })
+
   it('pinned rows render locked and never call the mutation', async () => {
     await renderPanel()
 
@@ -510,6 +548,21 @@ describe('SecurityPanel — denied commands', () => {
       expect(api.editUserDeniedCommand).toHaveBeenCalledWith('user-2', { pattern: 'curl .* \\| (ba|z)?sh ' }),
     )
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  })
+
+  it('Cancel in the Edit dialog hands focus back to the row menu trigger once the dialog has unmounted', async () => {
+    await renderPanel()
+    const trigger = screen.getByRole('button', { name: `Actions for pattern ${NOTED_PATTERN}` })
+
+    await openRowMenu(NOTED_PATTERN)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    // The modal restores focus as it unmounts, so the hand-back is read once
+    // it has gone, not before; the drain `waitFor` ends on is the barrier for
+    // the unmount's effect cleanup.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(document.activeElement).toBe(trigger)
   })
 
   it('a REJECTED edit keeps the dialog and its drafts, with the server reason', async () => {

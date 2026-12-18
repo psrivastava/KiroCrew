@@ -208,7 +208,6 @@ _SPLIT_HELPERS: dict[str, str] = {
     "_answer_permission_request": "permission_ladder",
     "_batch_refusal_outcome": "permission_ladder",
     "_bang_agent": "commands",
-    "_bang_allowlist": "commands",
     "_bang_channel": "commands",
     "_bang_dashboard": "commands",
     "_bang_link_to_dashboard": "commands",
@@ -216,6 +215,7 @@ _SPLIT_HELPERS: dict[str, str] = {
     "_bang_stop": "commands",
     "_bang_thread_agent": "commands",
     "_bang_title": "commands",
+    "_bang_trust": "commands",
     "_bang_voice": "commands",
     "_bang_yolo": "commands",
     "_deliver_answer": "delivery",
@@ -238,14 +238,26 @@ _SPLIT_HELPERS: dict[str, str] = {
 #: ``user_meta`` on ``maybe_route_linked_thread`` (the user row's meta a code
 #: channel passes), ``turn_context`` on it too (a pinned action answer's payload),
 #: ``interpret_commands`` on it too (an OPTIONS answer's label reaches the slot),
+#: ``had_voice_input`` on it too (the turn a Slack message starts speaks its answer),
 #: ``post_linked_approval``'s ``thread_ts`` widened to ``str | None`` (a code
 #: channel's own session posts its approval card top-level), its keyword-only
 #: ``mcp_server_name`` / ``tool_name`` / ``mcp_identity_trusted`` (the mirrored card
 #: names the trusted MCP server, as the native card does), its keyword-only
 #: ``slot_key`` / ``future`` (a click settles the slot and future that asked),
-#: its ``channel_trust`` (a code channel's card adds "Trust this channel"), and
-#: ``requester`` on ``_request_approval`` (the one shared Slack user who may answer).
-_BASE_SHAPE_DIGEST = "eb870bf59d698394491d22b12e39a4789da783a01b25829d9710144019900109"
+#: its ``channel_trust`` (a code channel's card adds "Trust this channel"),
+#: ``requester`` on ``_request_approval`` (the one shared Slack user who may answer),
+#: ``line_start`` on ``_filter_options_brackets`` (whether the text already sent
+#: ends a line, so a marker line is held from its start), and the keyword-only
+#: ``requester`` on ``post_linked_approval`` (the shared user whose message opened
+#: the linked slot's turn may answer its card), and the keyword-only
+#: ``thread_trust`` on ``post_linked_approval`` and ``_build_approval_blocks`` (a
+#: Conductor thread's conductor's card reads "Trust this thread"), ``bot`` on
+#: ``_persist_channel_config`` (``!channel bot`` saves a channel's Bot), and the
+#: keyword-only ``reason_sent`` on ``_steer_host_deny`` (its notice says the tool
+#: result carries Crew's own reason when the reject that follows sends one), and
+#: ``notice`` on ``_request_approval`` and keyword-only on ``_build_approval_blocks``
+#: (a held irreversible cloud command's card shows its high-risk line).
+_BASE_SHAPE_DIGEST = "a0a0547ad523ceb8744ac6e054deea8c30074dd48a59a394446ad128a42bba1a"
 
 #: Definitions that stay in the facade file, each because a repository guard, a
 #: contract or the import-time body reads it there. The reason per entry is in

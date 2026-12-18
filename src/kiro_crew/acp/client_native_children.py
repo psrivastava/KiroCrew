@@ -100,8 +100,9 @@ logger = logging.getLogger("kiro_crew.acp.client")
 
 
 #: The ACP subagents form claude-agent-acp sends a client that declares
-#: ``subagents`` (measured on 0.94.0): the child's lifecycle, on the session that
-#: started it.
+#: ``subagents`` (measured on 0.94.0, 0.107.0 and 0.113.0): the child's lifecycle, on
+#: the session that started it. On 0.113.0 the turn that starts a child does not
+#: wait for it: the prompt's answer comes first, and the child's frames follow.
 UPDATE_SUBAGENT_UPDATE = "subagent_update"
 #: The prompt a child was handed, on the child's own session. Its ``messageId`` is
 #: the parent's Agent ``toolCallId`` for the first delegation.
@@ -257,6 +258,30 @@ def _native_child_roster(self: AcpClient) -> list[AcpEvent]:
     return [AcpEvent(kind=EVENT_SUBAGENT_LIST, subagents=[dict(row) for row in rows])]
 
 
+#: The oldest claude-agent-acp whose ``subagent_update`` sends the child's task as
+#: its ``title`` and its agent type as its ``description``. claude-agent-acp 0.99.1
+#: changed ``rfdLabels`` (its published ``dist/native-subagents.js``): from there
+#: ``title`` is the child's name, else its task, else its role, and ``description``
+#: is the role only when it differs from the title, so a title alone is the role
+#: (the live announce skips a child with no role). 0.99.0 and older (0.94.0's
+#: ``agent-task-0.94.0.jsonl``) send the agent type as the ``title`` and the task as
+#: the ``description``. Below the floor, or with no reported version, that older
+#: order is read.
+CLAUDE_ACP_SUBAGENT_TITLE_IS_TASK_MIN_VERSION = (0, 99, 1)
+
+
+def _subagent_title_is_task(reader: Any) -> bool:
+    """Whether *reader*'s adapter sends a child's task as the ``subagent_update`` title."""
+    # Imported here: client_claude_session imports a module that imports this one.
+    from kiro_crew.acp.client_claude_session import _adapter_version_at_least
+
+    version = getattr(reader, "agent_version", "")
+    return _adapter_version_at_least(
+        version if isinstance(version, str) else "",
+        CLAUDE_ACP_SUBAGENT_TITLE_IS_TASK_MIN_VERSION,
+    )
+
+
 def _note_subagent_update(self: AcpClient, update: dict[str, Any]) -> list[AcpEvent]:
     """Merge one ``subagent_update`` into its row and return the roster.
 
@@ -288,10 +313,21 @@ def _note_subagent_update(self: AcpClient, update: dict[str, Any]) -> list[AcpEv
             self._native_child_cancellable.add(child_sid)
         else:
             self._native_child_cancellable.discard(child_sid)
-    if update.get("title"):
-        row["agentName"] = _label(update["title"])
-    if update.get("description"):
-        row["sessionName"] = row["initialQuery"] = _label(update["description"])
+    title, description = update.get("title"), update.get("description")
+    if not _subagent_title_is_task(self):
+        agent, task = title, description
+    elif description:
+        agent, task = description, title
+    else:
+        # A lone title is the role, which the live announce always has; the
+        # child's ``session_message`` prompt fills the task. shortcut: a replayed
+        # child with no role sends its task as a lone title, read as the agent
+        # as below the floor; telling them apart needs a field the adapter lacks.
+        agent, task = title, None
+    if agent:
+        row["agentName"] = _label(agent)
+    if task:
+        row["sessionName"] = row["initialQuery"] = _label(task)
     status = _standard_state_status(update.get("state"))
     if status is not None:
         row["status"] = status
@@ -353,7 +389,8 @@ def _untracked_child_call(child_key: str, update: dict[str, Any]) -> list[AcpEve
     the parent's own, and its directive would act on the parent's chat. The event
     carries no title and nothing is stored, so the bounds still hold. *child_key* is
     the child's sessionId, or the Agent call it serves when the frame names the
-    parent's session.
+    parent's session. The same call may be marked again on each later frame; every
+    consumer of the event is idempotent, so a repeat costs nothing.
     """
     tool_call_id = str(update.get("toolCallId") or "")
     if not child_key or not tool_call_id:
@@ -361,6 +398,21 @@ def _untracked_child_call(child_key: str, update: dict[str, Any]) -> list[AcpEve
     return [
         AcpEvent(kind=EVENT_SUBAGENT_ACTIVITY, sub_session_id=child_key, tool_call_id=tool_call_id)
     ]
+
+
+def _late_child_mark(child_key: str, update: dict[str, Any]) -> list[AcpEvent]:
+    """Mark a child's call first named a child's on a ``tool_call_update``.
+
+    claude-agent-acp emits a call eagerly, naming no parent, when Claude Code asks
+    permission for it before the Agent call that spawned its subagent has streamed.
+    The streamed ``tool_use`` then names the parent on a ``tool_call_update``, or the
+    adapter routes that update to the child's own session. The call is the child's
+    from then on, so it is marked there, ahead of the frame's own events: a result on
+    the same frame must find the mark, or the call's session directive would act on
+    the parent's chat. Every such update is marked, so a call already marked is
+    marked again, which is harmless (:func:`_untracked_child_call`).
+    """
+    return _untracked_child_call(child_key, update)
 
 
 def _native_child_events(self: AcpClient, msg: JsonRpcMessage) -> tuple[list[AcpEvent], bool]:
@@ -390,17 +442,20 @@ def _native_child_events(self: AcpClient, msg: JsonRpcMessage) -> tuple[list[Acp
         # declaration: the provenance caches its permission requests are judged by
         # fill from them. A tool call is still marked as a child's, and so is one on
         # the parent's session stamped with an Agent call this session has no link
-        # for. Its text and side frames are dropped, never the parent's.
+        # for, on each frame that says so (``_late_child_mark``). Its text and side
+        # frames are dropped, never the parent's.
         foreign = (
             isinstance(session_id, str)
             and bool(session_id)
             and bool(self._session_id)
             and session_id != self._session_id
         )
-        if kind == UPDATE_TOOL_CALL:
-            child_key = session_id if foreign else _parent_tool_use(update)
-            return _untracked_child_call(str(child_key), update), False
-        return [], foreign and kind != UPDATE_TOOL_CALL_UPDATE
+        if kind in (UPDATE_TOOL_CALL, UPDATE_TOOL_CALL_UPDATE):
+            child_key = str((session_id if foreign else _parent_tool_use(update)) or "")
+            if kind == UPDATE_TOOL_CALL:
+                return _untracked_child_call(child_key, update), False
+            return _late_child_mark(child_key, update), False
+        return [], foreign
     events: list[AcpEvent] = []
     if child_sid not in self._native_child_turn and child_sid in self._native_child_rows:
         # A background child started in an earlier turn: list it again here.
@@ -422,7 +477,7 @@ def _native_child_events(self: AcpClient, msg: JsonRpcMessage) -> tuple[list[Acp
             )
         return events, False
     if kind == UPDATE_TOOL_CALL_UPDATE:
-        return events, False
+        return events + _late_child_mark(child_sid, update), False
     text = _child_text(self.backend, kind, update)
     if text:
         self._prompt_or_tool_seen = True

@@ -7,11 +7,21 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Literal
 
-from kiro_crew.dashboard.chat_utils import _tool_identity_fields, slack_mirror_is_paused
+from kiro_crew.dashboard.chat_utils import (
+    HOST_DECLINE_CAUSE_META_KEY,
+    _tool_identity_fields,
+    slack_mirror_is_paused,
+)
 from kiro_crew.dashboard.deny_override import (
     deny_key_note_label,
     deny_override_enabled,
     override_decision,
+)
+from kiro_crew.dashboard.grant_answers import swept_by_yolo
+from kiro_crew.dashboard.slack_reconnect_wait import (
+    APPROVAL_NOTICE,
+    slack_reply_client,
+    wait_for_slack_reconnect,
 )
 from kiro_crew.dashboard.state import (
     DENY_CAUSE_APPROVAL_NO_BUDGET,
@@ -27,7 +37,8 @@ from kiro_crew.dashboard.turn_dispatch import (
     format_approval_no_budget_card,
     format_approval_timeout_card,
 )
-from kiro_crew.hooks import HOOK_EVENT_PRE_TOOL_USE
+from kiro_crew.deny_notice import host_reject_kwargs
+from kiro_crew.hooks import HOOK_EVENT_PRE_TOOL_USE, hook_tool_input
 from kiro_crew.safety_override import yolo_policy_permits
 from kiro_crew.security.readonly_bash import (
     command_invokes_git,
@@ -61,6 +72,7 @@ if TYPE_CHECKING:
         logger,
         pin_human_approval,
         post_linked_approval,
+        read_effective_agent,
         redact_credentials,
         redact_exfiltration_urls,
         sel,
@@ -75,6 +87,7 @@ if TYPE_CHECKING:
         _reject_invalid_tool,
         _steer_policy_notice,
     )
+    from kiro_crew.dashboard.chat_turn.recipient import slack_approval_withheld
     from kiro_crew.dashboard.chat_turn.tool_approval import (
         _audit_approve_refused,
         _deny_override_card_meta,
@@ -141,6 +154,13 @@ async def _on_permission_prompt(
                 else {"reason": "batch_rejection"}
             ),
         )
+        # A host-caused cascade's reject also carries Crew's own reason where the
+        # request takes one (KAS), so each member's tool result says "not the user".
+        _cascade_reject = (
+            host_reject_kwargs(event, _cascade_cause, cause=DENY_CAUSE_BATCH_CASCADE)
+            if _cascade_cause
+            else {}
+        )
         if _cascade_cause and not _batch_cascade_steered:
             # Host-caused cascade: the batch's originating decline
             # was an auto-decline (approval timeout, no budget,
@@ -168,6 +188,7 @@ async def _on_permission_prompt(
                 _cascade_cause,
                 [],
                 cause=DENY_CAUSE_BATCH_CASCADE,
+                reason_sent=bool(_cascade_reject),
             )
             turn._batch_cascade_steered = _batch_cascade_steered
         # User-originated cascade. When the
@@ -179,7 +200,10 @@ async def _on_permission_prompt(
         # Host-caused cascades are corrected by the
         # provenance-gated steer above.
         await _reject_attributed(
-            client, event.request_id, attribution="exempt: user-originated cascade"
+            client,
+            event.request_id,
+            attribution="exempt: user-originated cascade",
+            reason=_cascade_reject.get("reason", ""),
         )
         slot.append(
             "tool",
@@ -228,7 +252,7 @@ async def _on_permission_prompt(
         sanitized, _ = redact_credentials(sanitized)
         perm_meta["tool_input"] = sanitized
     # Flag read-only bash commands for context-aware buttons
-    cmd = _extract_bash_command(event.tool_input) if event.tool_input else ""
+    cmd = _extract_bash_command(event.tool_input) if event.is_shell and event.tool_input else ""
     if cmd:
         # Same rule as _on_permission_request's trust-reads branch, so
         # the card never offers a trust-reads grant that would not cover git.
@@ -249,6 +273,18 @@ async def _on_permission_prompt(
     # optional there: a card missing them still renders its command.
     perm_meta["tool_kind"] = _redact_tool_field(event.tool_kind or "", limit=64)
     perm_meta.update(_tool_identity_fields(event))
+    # Imported here: this body runs on the chat runner module's globals.
+    from kiro_crew.dashboard.engine_subagent_cards import APPROVAL_TASK_MAX, approval_card_fields
+    from kiro_crew.security import redact_and_truncate
+
+    # Display only: a KAS engine sub-agent's task, or the sub-agent that asked.
+    # Model-written, so redacted before the cut, like every field of the card.
+    perm_meta.update(
+        {
+            key: redact_and_truncate(value, APPROVAL_TASK_MAX)
+            for key, value in approval_card_fields(turn, event).items()
+        }
+    )
     # A file grant is offered only for a path that names no link on this host,
     # read off the loop (it touches the file system); the trusted-pattern tier
     # checks the same before it honours one.
@@ -259,6 +295,11 @@ async def _on_permission_prompt(
         )
         if _grant_path:
             _path_scope_trusted = not await asyncio.to_thread(path_trust_unresolved, _grant_path)
+    # The chat's own browser call: its grant is the host of the page it acts on.
+    # Imported here: this body runs on the chat runner module's globals.
+    from kiro_crew import browser_host_trust
+
+    _browser_page = browser_host_trust.page_url_for(event, session_key, client, state)
     _trust_key = approval_command(
         event.tool_input or "",
         is_shell=event.is_shell,
@@ -266,7 +307,10 @@ async def _on_permission_prompt(
         mcp_server_name=event.mcp_server_name,
         raw_tool_params=event.raw_tool_params,
         path_scope_trusted=_path_scope_trusted,
+        browser_page_url=_browser_page,
     )
+    # Read before the card is answered: only a grant made by the answer is checked.
+    _site_granted_before = browser_host_trust.site_grant_covers(_trust_key, slot)
     _display_command = approval_display_command(
         event.tool_input or "",
         is_shell=event.is_shell,
@@ -274,6 +318,7 @@ async def _on_permission_prompt(
         mcp_server_name=event.mcp_server_name,
         raw_tool_params=event.raw_tool_params,
         path_scope_trusted=_path_scope_trusted,
+        browser_page_url=_browser_page,
     )
     _full = _extract_full_command(_display_command)
     _safe_full, _ = redact_exfiltration_urls(_full)
@@ -306,6 +351,9 @@ async def _on_permission_prompt(
         # them so two different pairs cannot share a durable grant.
         perm_meta["trust_command_key"] = _trust_key
         perm_meta["trust_command_grantable"] = "1"
+        if browser_host_trust.is_host_key(_trust_key):
+            # The card words the row as a site grant, read or act, not a command.
+            perm_meta["browser_trust_class"] = _trust_key.rsplit(":", 1)[1]
     # A broad per-slot Trust click is still a durable grant, so it
     # carries an explicit server proof: an alternate approval
     # surface must not offer it merely because it received a
@@ -331,7 +379,16 @@ async def _on_permission_prompt(
         # Imported here: this body runs on the chat runner module's globals.
         from kiro_crew.dashboard import always_allow_tool
 
-        perm_meta.update(await asyncio.to_thread(always_allow_tool.card_fields, event))
+        # The agent that serves this turn, as the gate reads it for the grant
+        # (``ToolCall.resolved_agent``), never the slot's alias.
+        perm_meta.update(
+            await asyncio.to_thread(
+                always_allow_tool.card_fields,
+                event,
+                resolved_agent=read_effective_agent(client),
+                session_key=session_key,
+            )
+        )
     if event.takes_rejection_reason and _override_offer is None:
         # The card may ask why: this backend hands a rejection's reason to the
         # model. Not on a deny-rule override card, whose rejection is the rule's
@@ -351,12 +408,51 @@ async def _on_permission_prompt(
             # The card shows the refused command itself, redacted as the
             # label is, so the person reads what an allow would run.
             perm_meta["deny_override_command"] = _safe_full
-    from kiro_crew import web_ask_rule
+    from kiro_crew import person_ask
 
     if getattr(turn, "_web_ask", ""):
-        # An organisation's ``ask`` on this web call: a later trust grant's sweep
-        # of pending cards does not answer it (``web_ask_rule``).
-        perm_meta[web_ask_rule.CARD_META_KEY] = "1"
+        # A call only a person may approve: a later trust grant's sweep of pending
+        # cards does not answer it, and a first-use AWS card offers no standing grant.
+        perm_meta[person_ask.CARD_META_KEY] = "1"
+        person_ask.strip_standing_grants(turn._web_ask, perm_meta)
+        perm_meta.update(person_ask.aws_card_mark(turn._web_ask))
+        if _override_offer is None:
+            # A deny-rule override card keeps its own actions: a soft-confirm allow
+            # would be read as a refusal there (``deny_override.override_decision``).
+            perm_meta.update(await person_ask.soft_card_mark(turn._web_ask, event))
+        from kiro_crew.dashboard.deny_override import slot_is_owners, turn_is_owners
+
+        if "soft_confirm" in perm_meta and slot_is_owners(slot) and turn_is_owners(slot):
+            # Always allow writes the owner's keystone: only the owner's own chat offers it.
+            perm_meta["soft_confirm_always"] = "1"
+            from kiro_crew.security import soft_confirm as _soft_confirm
+
+            _tiers = await _soft_confirm.tier_labels(event)
+            if _tiers.pop("soft_confirm", "") != perm_meta["soft_confirm"]:
+                # The owner's choices moved between the two reads: no tier names
+                # a row other than the one this card holds.
+                _tiers = {}
+            _exact = _tiers.pop("soft_confirm_exact", "")
+            # The whole-rule and root tiers name the catalog's own words.
+            perm_meta.update(_tiers)
+            # The exact tier names this call's bytes, so it follows the command
+            # grant's own rule: none for a redacted command or one a gate refuses.
+            if (
+                _exact
+                and not event.tool_input_redacted
+                and _shown(_exact) == _exact
+                and not refuses(_exact, _shown)
+            ):
+                perm_meta["soft_confirm_exact"] = _exact
+    from kiro_crew.dashboard import grant_answers
+
+    if ("soft_confirm" in perm_meta or _override_offer is not None) and (
+        grant_answers.yolo_would_answer(
+            slot, turn, event, override_card=_override_offer is not None
+        )
+    ):
+        # A card a live YOLO would not have drawn: turning YOLO on answers it.
+        perm_meta[grant_answers.YOLO_ANSWERS_META_KEY] = "1"
     # A decline known before the row exists is born into the row. Spec:
     # docs/system-specs/modules/app-notifications.md, "Sound events" (permission row).
     if tool_approval_timeout_secs() <= 0:
@@ -365,6 +461,41 @@ async def _on_permission_prompt(
         # Only a card someone can still answer gets the held notices.
         for _notice in _declined_grant_notices.values():
             slot.append("system", _notice, "msg msg-info")
+    if (
+        # A reconnect took the client this turn mirrors through: wait for it
+        # BEFORE the card's future exists, so a turn cancelled in the wait leaves
+        # no approval pending, and the card then posts through the client it
+        # publishes. A turn that started with no client has no live mirror
+        # (``turn._mirror_chan``) and neither waits nor is told. The post's own
+        # checks below run again after the wait.
+        "resolved" not in perm_meta
+        and _override_offer is None
+        and turn._mirror_chan
+        and turn._mirror_thread
+        and slot._slack_linked
+        and slot._slack_channel
+        and slot._slack_thread_ts
+        and not state.slack_client
+        and not slack_mirror_is_paused(state, session_key)
+    ):
+        await wait_for_slack_reconnect(state)
+        if not slack_mirror_is_paused(state, session_key):
+            slack_reply_client(
+                state, session_key, slot._slack_channel, turn=turn, notice=APPROVAL_NOTICE
+            )
+    # A thread an app linked takes the prompt only while a post of the app's there would
+    # pass. Asked here, BEFORE the card's future exists, as the reconnect wait is. The
+    # answer is for the destination the slot holds when the ask returns, and there is no
+    # await from there to the post below, so the destination asked is the one posted to.
+    _approval_link_withheld = bool(
+        "resolved" not in perm_meta
+        and _override_offer is None
+        and slot._slack_linked
+        and slot._slack_channel
+        and slot._slack_thread_ts
+        and state.slack_client
+        and await slack_approval_withheld(turn, slot)
+    )
     permission_row = slot.append(
         "permission",
         f"{_child_lf_warning}{_safe_title}" if _child_lf_warning else _safe_title,
@@ -421,6 +552,8 @@ async def _on_permission_prompt(
         # would solicit an answer where they are not looking;
         # the dashboard carries the same prompt.
         and not slack_mirror_is_paused(state, session_key)
+        # Nor into a thread an app linked whose rules withhold it (asked above).
+        and not _approval_link_withheld
     ):
         try:
             # A Slack Code channel's own session posts top-level,
@@ -428,6 +561,22 @@ async def _on_permission_prompt(
             # from the same helper); every other linked thread
             # keeps threading under ``_slack_thread_ts``.
             _approval_thread = code_channel_post_thread(slot._slack_channel, slot._slack_thread_ts)
+            # A Conductor thread's own conductor offers "Trust this thread", as
+            # its workers' cards do; the click's owner gates decide the grant.
+            from kiro_crew.slack.code_channels.thread_runtime import (
+                conductor_thread_of as _conductor_thread_of,
+            )
+
+            try:
+                _thread_trust = (
+                    _approval_thread is not None and _conductor_thread_of(slot) is not None
+                )
+            except Exception:
+                # Never let the offer cost the prompt its delivery.
+                _thread_trust = False
+            # Imported here: this body runs on the chat runner module's globals.
+            from kiro_crew.slack.turn_requester import turn_requester as _slack_turn_requester
+
             _slack_approval_ts = await post_linked_approval(
                 state.slack_client,
                 slot._slack_channel,
@@ -443,7 +592,22 @@ async def _on_permission_prompt(
                 mcp_identity_trusted=event.mcp_identity_trusted,
                 slot_key=slot.key,
                 future=fut,
-                channel_trust=_approval_thread is None,
+                channel_trust=_approval_thread is None or _thread_trust,
+                thread_trust=_thread_trust,
+                # The shared user whose message alone opened this turn may answer
+                # its own call too. A code channel's own session stays the owner's,
+                # and so does a child's call: a background child can outlive the
+                # turn that started it and ask under a later one. Only a backend
+                # that marks its children's calls can tell them apart
+                # (``child_calls_marked``, as ``deny_override`` requires).
+                requester=(
+                    _slack_turn_requester(slot)
+                    if _approval_thread is not None
+                    and getattr(event, "child_calls_marked", False) is True
+                    and not getattr(event, "sub_session_id", "")
+                    and not getattr(event, "native_child_call", False)
+                    else ""
+                ),
             )
             if _slack_approval_ts is None and not fut.done():
                 # Delivery failed — do not park for the whole
@@ -466,6 +630,7 @@ async def _on_permission_prompt(
                     "this Slack thread, so I auto-declined it. Please retry, or "
                     "approve from the dashboard.",
                     "msg msg-a",
+                    meta={HOST_DECLINE_CAUSE_META_KEY: DENY_CAUSE_APPROVAL_UNDELIVERABLE},
                 )
                 state.push_slots_update()
                 fut.set_result("rejected")
@@ -594,15 +759,12 @@ async def _on_permission_prompt(
     # card's advice. Read before the wait from what is already in scope. Not when
     # YOLO is already active, since the prompt still reached a person (the grant
     # does not reach this chat, or skipped this call); not when policy does not
-    # permit YOLO, which then cannot be turned on; not for a deny-rules
-    # override card, which only the owner's own click approves (deny_override);
-    # not when no auto-approve answers this request (a card's turn, a held Bot
+    # permit YOLO, which then cannot be turned on; not when no auto-approve answers this request (a card's turn, a held Bot
     # limit or an organisation's web ``ask``: ``_no_auto_approve``); not for a child
     # call the YOLO rung never takes (``child_unconditional_grant_eligible``).
     _yolo_covers = not (
         state.is_yolo_active()
         or not yolo_policy_permits()
-        or _override_offer is not None
         or turn._no_auto_approve
         or not event.child_unconditional_grant_eligible
     )
@@ -626,6 +788,7 @@ async def _on_permission_prompt(
             # Only a prompt that will really wait is bridged: one declined above for
             # lack of budget, or already answered, is not pending. One plain call,
             # never awaited, inside the try whose finally cleans the approval up.
+            from kiro_crew.messaging.renderer import trusted_mcp_identity
             from kiro_crew.notifications.bridge_approval_note import schedule_pending_approval
 
             schedule_pending_approval(
@@ -638,6 +801,8 @@ async def _on_permission_prompt(
                 session_title=slot.display_title,
                 slack_card=_slack_approval_ts is not None,
                 approval_detail=event.tool_input or event.title or "",
+                # The proven MCP server and tool, as the linked Slack card names them.
+                mcp_identity=trusted_mcp_identity(event),
                 # An override card is answered on the dashboard alone, and an
                 # unverified child request shows only agent-authored text.
                 answerable=_override_offer is None and not _child_lf_warning,
@@ -733,6 +898,9 @@ async def _on_permission_prompt(
         _host_cancelled = True
         raise
     finally:
+        # Turning YOLO on answered this card (``grant_answers``): no person did,
+        # so the approval below pins nothing and is audited as YOLO's.
+        _swept_by_yolo = swept_by_yolo(permission_row)
         if _override_offer is not None:
             # Only the owner's own override click approves this card; every
             # other answer, a trust sweep's "approved" included, refuses.
@@ -741,7 +909,12 @@ async def _on_permission_prompt(
             try:
                 # Stays English: ``_approval_card`` is the approval formatter's
                 # own output (the tool and its decision), carried verbatim.
-                slot.append("error", _approval_card, "msg msg-err")
+                slot.append(
+                    "error",
+                    _approval_card,
+                    "msg msg-err",
+                    meta={HOST_DECLINE_CAUSE_META_KEY: _host_deny_cause},
+                )
             except Exception:
                 logger.debug("Failed to render approval card", exc_info=True)
         _owns_approval = slot.unregister_approval(str(event.request_id), fut)
@@ -876,6 +1049,8 @@ async def _on_permission_prompt(
                 resolve_linked_approval(slot._slack_channel, _slack_approval_ts)
                 # A code-channel card its Trust answered says so in
                 # place; every other card goes once decided.
+                # A reconnect may have taken the client the card posted with.
+                await wait_for_slack_reconnect(state)
                 if state.slack_client and not keep_code_channel_card(
                     slot._slack_channel, _slack_approval_ts
                 ):
@@ -905,6 +1080,12 @@ async def _on_permission_prompt(
         slot._trust_reads = True
         # A person chose this slot's mode: its creator's changes stop reaching it.
         slot._posture_inherited = False
+        # A Kiro Workflows step that asked under this chat's previous mode is
+        # judged again. The answer approves this one request and no other held
+        # call, the chat's own or a step's.
+        from kiro_crew.dashboard.kas_workflow_triggers import recheck_step_approvals
+
+        await recheck_step_approvals()
         outcome = "approved"
     if outcome == "approved" and _override_offer is not None:
         # The click lets the named rule step aside, not the whole gate: judge the
@@ -948,10 +1129,12 @@ async def _on_permission_prompt(
         # runs, so those calls fire them here.
         pre_hook_results: list[str] = []
         if not turn._pre_tool_hooks_fired:
-            try:
-                _parsed_input = json.loads(event.tool_input) if event.tool_input else None
-            except Exception:
-                _parsed_input = None
+            _parsed_input = hook_tool_input(
+                event.raw_tool_params,
+                event.tool_input,
+                mcp_server=event.mcp_server_name,
+                tool_identity=event.tool_name,
+            )
             try:
                 pre_hook_results = await _fire(
                     turn,
@@ -985,6 +1168,7 @@ async def _on_permission_prompt(
                 refusal_reasons=_refusal_reasons,
                 refusal_notices=_refusal_notices,
                 metadata={"reason": "interactive"},
+                refusal_causes=turn._refusal_causes,
             )
         else:
             # BEFORE approve_tool, not after: the approval response
@@ -1009,8 +1193,12 @@ async def _on_permission_prompt(
             # a durable grant from an approval that was never about
             # running `gh` at all. Same reason the trusted-pattern tier
             # in _on_permission_request tests it.
-            if event.is_shell and cmd:
-                await asyncio.to_thread(pin_human_approval, cmd)
+            if event.is_shell and cmd and not _swept_by_yolo:
+                await asyncio.to_thread(
+                    pin_human_approval,
+                    cmd,
+                    shell_loads_no_profile=getattr(event, "shell_loads_no_profile", False) is True,
+                )
             # The transport floor judges the call again, so it gets the keys the
             # gate was judged with: an override's, or the session's overrides
             # (none for almost every call, which then goes through unchanged).
@@ -1019,6 +1207,13 @@ async def _on_permission_prompt(
                 if _override_offer is not None
                 else _deny_waiver_kwargs(turn)
             )
+            # This click made the site grant (none covered the call when the card
+            # was drawn, one does now): the op route checks the tab is still on
+            # that host. A plain approval runs as it always has.
+            if not _site_granted_before and browser_host_trust.site_grant_covers(_trust_key, slot):
+                browser_host_trust.note_host_approval(
+                    session_key, _trust_key, event.raw_tool_params
+                )
             approval_sent = await client.approve_tool(event.request_id, **_floor_waivers)
             if approval_sent is False:
                 _audit_approve_refused(
@@ -1043,15 +1238,16 @@ async def _on_permission_prompt(
                 source="dashboard",
                 tool_name=_approved_title,
                 tool_kind=event.tool_kind,
-                outcome="approved",
+                outcome="auto_approved" if _swept_by_yolo else "approved",
                 request_id=event.request_id,
                 metadata=(
-                    {"reason": "interactive"}
+                    {"reason": "yolo" if _swept_by_yolo else "interactive"}
                     if _override_offer is None
                     else {
                         "reason": "deny_override",
                         "scope": _override_offer.scope,
                         "rule": _redact_display_text(_override_offer.key),
+                        **({"answered_by": "yolo"} if _swept_by_yolo else {}),
                     }
                 ),
             )
@@ -1080,13 +1276,14 @@ async def _on_permission_prompt(
             tool_kind=event.tool_kind,
             outcome="rejected_once" if outcome == "rejected_once" else "rejected",
             request_id=event.request_id,
-            # An expired prompt is nobody's answer: the row says so, as the
-            # headless funnel's does, instead of reading as the person's no.
+            # A host decline is nobody's answer: the row names the host's cause
+            # (an expired prompt as the headless funnel's does), not the person's
+            # no or the read-only allowlist, which only says why a card was shown.
             metadata={
                 "reason": (
                     "approval_expired"
                     if _host_deny_cause == DENY_CAUSE_APPROVAL_TIMEOUT
-                    else _safety_reason or "interactive"
+                    else _host_deny_cause or _safety_reason or "interactive"
                 )
             },
         )
@@ -1109,6 +1306,14 @@ async def _on_permission_prompt(
         # arms render are already the human's explanation, so the
         # display row the policy paths add would paint the same
         # event twice.
+        # A host auto-decline sends Crew's own reason (KAS only): the tool
+        # result then says "not the user" itself, and the notice says so. It
+        # never becomes _sent_reason below, so nothing treats it as someone's words.
+        _host_reason = (
+            host_reject_kwargs(event, _host_deny_reason, cause=_host_deny_cause).get("reason", "")
+            if _host_deny_cause
+            else ""
+        )
         if _host_deny_cause:
             await _steer_policy_notice(
                 client,
@@ -1116,6 +1321,7 @@ async def _on_permission_prompt(
                 _host_deny_reason,
                 [],
                 cause=_host_deny_cause,
+                reason_sent=bool(_host_reason),
             )
         # Interactive user denial. The person
         # clicked Reject (or "reject once"), so kiro-cli's "User
@@ -1129,15 +1335,29 @@ async def _on_permission_prompt(
         # that steer's job, not this marker's.
         # The person's own words go with their own rejection only: a host
         # auto-decline carries none, and only a request that takes one gets it.
+        _sent_reason = (
+            _rejection_reason if event.takes_rejection_reason and not _host_deny_cause else ""
+        )
+        if _sent_reason:
+            # A reason is typed on the dashboard card, never by a linked Slack
+            # opener (a Slack click carries none): someone else's words now reach
+            # this turn, so its prompts go back to the owner alone.
+            from kiro_crew.slack.turn_requester import forget_turn_requester
+
+            forget_turn_requester(slot)
         await _reject_attributed(
             client,
             event.request_id,
             attribution="exempt: interactive user denial",
-            reason=(
-                _rejection_reason if event.takes_rejection_reason and not _host_deny_cause else ""
-            ),
+            reason=_sent_reason or _host_reason,
         )
-        if _safety_reason:
+        if _host_deny_cause:
+            # The host declined (timeout, no budget, Slack delivery): name that,
+            # not the read-only allowlist, which only says why a card was shown.
+            _reject_label = tool_row(
+                "refused", f"{_safe_reject_title} (declined: {_host_deny_reason})"
+            )
+        elif _safety_reason:
             _reject_label = tool_row(
                 "refused", f"{_safe_reject_title} (cancelled — {_safety_reason})"
             )

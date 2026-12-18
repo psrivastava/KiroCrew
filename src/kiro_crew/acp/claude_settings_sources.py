@@ -9,17 +9,25 @@ writing one.
 Whether one decides thinking (turns it off, sets its budget or chooses its display):
 the claude launch asks before it sets a thinking display, which would otherwise
 override that choice (:func:`a_source_decides_thinking`).
+
+Whether one chooses the prompt-cache TTL: the claude launch asks before it sets
+``CLAUDE_CODE_PROMPT_CACHE_TTL`` (:func:`a_source_decides_prompt_cache_ttl`).
+
+Whether one keeps commands in Claude Code's own sandbox: the claude session asks
+before it turns that sandbox off inside Crew's Linux launcher
+(:func:`a_source_keeps_commands_in_its_sandbox`).
 """
 
 from __future__ import annotations
 
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from kiro_crew import platform_compat
-from kiro_crew.user_json import loads_user_json
+from kiro_crew.user_json import loads_user_json, loads_user_jsonc
 
 #: Ceiling on a Claude Code settings file read only to inspect a few keys.
 CLAUDE_SETTINGS_MAX_BYTES = 1 << 20
@@ -213,12 +221,120 @@ def a_source_decides_thinking(
     ``env`` budget, and hands Claude Code the display as an explicit choice, which
     it takes over the file's ``showThinkingSummaries``. A file whose ``env`` names
     the display is the operator's choice too, though the adapter reads only its own
-    process environment. Checks the user file, the project's ``settings.json`` and
-    ``settings.local.json`` (none when *work_dir* is None), and the managed file
-    plus its drop-ins. Each file is read alone, so a file that decides thinking
-    counts even when a higher tier overrides it; the cost of that is only a display
-    left unset. Never raises: a missing, unreadable or malformed file decides
+    process environment. Files and failures as :func:`_a_source_decides`.
+    """
+    return _a_source_decides(
+        _decides_thinking, work_dir, config_dir=config_dir, managed_dir=managed_dir
+    )
+
+
+#: The ``env`` names in a settings file that choose Claude Code's main-conversation
+#: prompt-cache TTL, beside the ``promptCacheTtl`` key
+#: (https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself).
+_PROMPT_CACHE_TTL_ENV_NAMES = (
+    "CLAUDE_CODE_PROMPT_CACHE_TTL",
+    "FORCE_PROMPT_CACHING_5M",
+    "ENABLE_PROMPT_CACHING_1H",
+)
+
+
+def _decides_prompt_cache_ttl(path: Path, *, follow_links: bool = True) -> bool:
+    """Whether the settings file at *path* sets ``promptCacheTtl`` or an ``env``
+    naming one of :data:`_PROMPT_CACHE_TTL_ENV_NAMES`. Any failure to read or parse
+    the file counts as deciding nothing."""
+    data = _settings_object(path, follow_links=follow_links)
+    if data is None:
+        return False
+    if "promptCacheTtl" in data:
+        return True
+    env = data.get("env")
+    return isinstance(env, dict) and any(name in env for name in _PROMPT_CACHE_TTL_ENV_NAMES)
+
+
+def a_source_decides_prompt_cache_ttl(
+    work_dir: Path | None,
+    *,
+    config_dir: Path | None = None,
+) -> bool:
+    """Whether a Claude Code settings file chooses the prompt-cache TTL.
+
+    The claude launch asks this before it sets ``CLAUDE_CODE_PROMPT_CACHE_TTL``:
+    Claude Code ranks that variable above the ``promptCacheTtl`` setting, so
+    setting it would override the file. Files and failures as
+    :func:`_a_source_decides`.
+    """
+    return _a_source_decides(_decides_prompt_cache_ttl, work_dir, config_dir=config_dir)
+
+
+def _keeps_commands_sandboxed(path: Path, *, follow_links: bool = True) -> bool:
+    """Whether the settings file at *path* sets ``sandbox.allowUnsandboxedCommands: false``.
+
+    Fails closed, unlike the readers above: a file whose bytes cannot be examined
+    (:func:`read_claude_settings_bytes` gives None), bytes that are neither UTF-8 nor
+    UTF-16LE, and JSON nested past the parser's depth all count as setting it. The
+    text is read as JSONC (comments and trailing commas), so a file Claude Code may
+    read leniently still counts. Only a missing file, or text Claude Code could not
+    take settings from either (not JSON even then, or not an object), decides
     nothing.
+    """
+    try:
+        raw = read_claude_settings_bytes(path, follow_links=follow_links)
+    except FileNotFoundError:
+        return False
+    if raw is None:
+        return True
+    encoding = "utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-8"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        return True
+    try:
+        data = loads_user_jsonc(text)
+    except RecursionError:
+        return True
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    sandbox = data.get("sandbox")
+    return isinstance(sandbox, dict) and sandbox.get("allowUnsandboxedCommands") is False
+
+
+def a_source_keeps_commands_in_its_sandbox(
+    work_dir: Path | None,
+    *,
+    config_dir: Path | None = None,
+    managed_dir: Path | None = None,
+) -> bool:
+    """Whether a Claude Code settings file keeps commands in Claude Code's own sandbox.
+
+    ``sandbox.allowUnsandboxedCommands: false`` (:func:`_keeps_commands_sandboxed`)
+    means no command may run outside that sandbox. The claude session asks this
+    before it turns Claude Code's own sandbox off inside Crew's Linux launcher,
+    where that sandbox cannot start, and leaves it on when this is True. Files as
+    :func:`_a_source_decides`; a file whose bytes cannot be examined counts as
+    keeping them.
+    """
+    return _a_source_decides(
+        _keeps_commands_sandboxed, work_dir, config_dir=config_dir, managed_dir=managed_dir
+    )
+
+
+def _a_source_decides(
+    decides: Callable[..., bool],
+    work_dir: Path | None,
+    *,
+    config_dir: Path | None = None,
+    managed_dir: Path | None = None,
+) -> bool:
+    """Whether *decides* holds for any Claude Code settings file a launch reads.
+
+    Checks the user file, the project's ``settings.json`` and ``settings.local.json``
+    (none when *work_dir* is None), and the managed file plus its drop-ins. Each file
+    is read alone, so a file that decides counts even when a higher tier overrides
+    it; the cost of that is only a default left unset. Never raises. A missing,
+    unreadable or malformed file decides nothing, except where *decides* fails
+    closed (:func:`_keeps_commands_sandboxed`).
     """
     user_dir = config_dir if config_dir is not None else claude_config_dir()
     managed = (
@@ -226,15 +342,15 @@ def a_source_decides_thinking(
         if managed_dir is not None
         else platform_compat.claude_code_managed_settings_dir()
     )
-    if user_dir is not None and _decides_thinking(user_dir / "settings.json"):
+    if user_dir is not None and decides(user_dir / "settings.json"):
         return True
     if work_dir is not None:
         # A cloned repository controls these two, so a link there is refused.
         project = Path(work_dir) / ".claude"
         for name in ("settings.json", "settings.local.json"):
-            if _decides_thinking(project / name, follow_links=False):
+            if decides(project / name, follow_links=False):
                 return True
-    return any(_decides_thinking(path) for path in _managed_settings_files(managed))
+    return any(decides(path) for path in _managed_settings_files(managed))
 
 
 #: The marker a Claude model id ends with to ask for the 1M-token window.

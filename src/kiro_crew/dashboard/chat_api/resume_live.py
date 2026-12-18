@@ -22,6 +22,7 @@ if TYPE_CHECKING:
         load_window_off_loop,
         members_mod,
         queue_view,
+        refused_durable_ids,
         sel,
         slot_history_key,
         transcripts_share_file,
@@ -116,6 +117,18 @@ async def _live_slot_resume_payload(state, existing) -> dict:
     recent, next_before, floor_reached = await clip_page_off_loop(
         state.conversation_log, slot_history_key(existing), recent, next_before
     )
+    # The client sends this cursor back to slot detail, which pages the corpus.
+    from kiro_crew.dashboard.archived_prefix import live_offset
+
+    archived = await live_offset(
+        state.conversation_log,
+        existing,
+        slot_history_key(existing),
+        (getattr(existing, "_disk_older_count", 0) or 0) + total,
+        recent,
+        window_may_predate_rotation=True,
+    )
+    next_before, total = next_before + archived, total + archived
     prepared = _prepare_messages(
         recent,
         existing.running,
@@ -129,7 +142,11 @@ async def _live_slot_resume_payload(state, existing) -> dict:
         "key": existing.key,
         "history_key": slot_history_key(existing),
         "messages": prepared,
-        "queue": queue_view(existing._queue, written=written_queue_ids(existing)),
+        "queue": queue_view(
+            existing._queue,
+            refused_durable_ids(existing.durable_source()),
+            written_queue_ids(existing),
+        ),
         "total": total,
         "has_more": next_before > 0 and not floor_reached,
         "next_before": next_before,

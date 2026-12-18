@@ -47,6 +47,12 @@ DELIVER_MIN_PRIORITIES: tuple[str, ...] = ("critical", "default", "all")
 #: The floor a route gets when ``deliver_to`` is set without one.
 DEFAULT_DELIVER_MIN_PRIORITY = "critical"
 
+#: Channels whose notes stay in the dashboard: no bridge route posts them to a chat
+#: app and no Web Push banner carries them to a closed device. A Crew API app's scope
+#: promises the owner the bell only, and either path would hand a third party's text
+#: to another service without the app's name beside it.
+BELL_ONLY_CHANNELS: frozenset[str] = frozenset({"system.crew_api"})
+
 #: The note priorities each floor lets through.
 _FLOOR_ADMITS: dict[str, frozenset[str]] = {
     "critical": frozenset({"critical"}),
@@ -190,6 +196,9 @@ class BridgeDispatcher:
         # shows no banner and skips Web Push, so it posts no new chat message either.
         if note.get("silenced") or note.get("quiet"):
             return ()
+        # A bell-only channel's notes stay in the dashboard whatever route is set.
+        if note.get("channel") in BELL_ONLY_CHANNELS:
+            return ()
         rule = self.rule_for(note.get("channel"))
         if not rule.transports or not rule.admits(note.get("priority")):
             return ()
@@ -318,5 +327,9 @@ class BridgeDispatcher:
 
     async def drain(self) -> None:
         """Wait for every delivery started so far (shutdown and tests)."""
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        # Only the tasks still running: a finished task leaves the set in a done
+        # callback that runs on a later loop pass, and gathering only finished tasks
+        # completes without yielding (Python 3.12+), so waiting for the set to empty
+        # would spin and never give the loop that pass.
+        while pending := [task for task in self._tasks if not task.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)

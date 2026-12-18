@@ -542,6 +542,15 @@ def resolve_loaded_callable(app_name: str, module_path: str) -> Callable[..., An
         # unloaded/reloaded. Drop it and fall through to what is loaded NOW, so a
         # v1 shutdown is never used against a v2 worker.
         _shutdown_callables.pop(app_name, None)
+    return loaded_callable(app_name, module_path)
+
+
+def loaded_callable(app_name: str, module_path: str) -> Callable[..., Any] | None:
+    """``module.path:callable`` from this app's module already in ``sys.modules``, or None.
+
+    Imports nothing, so the callable shares the module state the app's routes and
+    startup hook already built.
+    """
     if ":" not in module_path:
         return None
     dotted_path, callable_name = module_path.rsplit(":", 1)
@@ -583,13 +592,16 @@ def unload_app_modules(app_name: str) -> int:
                 delattr(parent, leaf_name)
     to_remove = [*synthetic, *real_name]
     clear_shutdown_callable(app_name)
-    # A seam provider the app registered from its installed code now imports
-    # modules that are gone; a builtin's provider for the same seam takes it back.
-    seams.release_app(app_name)
     # Bump the load generation so a NEXT enable's cache entry is distinguishable
     # from this one -- any callable still cached under the old generation (e.g.
     # captured by a concurrent path) is treated as stale by resolve_loaded_callable.
+    # Before the seam release below, so a context of this load that registers a seam
+    # after it is refused (``seams.register_from_context``) instead of outliving it.
     _app_load_generation[app_name] = _current_generation(app_name) + 1
+    # A seam provider the app registered from its installed code now imports
+    # modules that are gone; a builtin's provider for the same seam takes it back,
+    # and one its context registered is removed.
+    seams.release_app(app_name)
     if to_remove:
         logger.debug("Unloaded %d module(s) for app %s", len(to_remove), app_name)
     return len(to_remove)

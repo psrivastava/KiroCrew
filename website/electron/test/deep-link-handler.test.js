@@ -1,3 +1,4 @@
+const { readFileSync: readSource } = require("./source-with-owners");
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -68,6 +69,16 @@ describe("createDeepLinkHandler", () => {
     assert.equal(h.pending(), null);
   });
 
+  it("a Bots page link is held and flushed exactly like a session link", () => {
+    const { fn, calls } = fakeDeliver();
+    const h = createDeepLinkHandler({ deliver: fn });
+    assert.equal(h.handleUrl("kirocrew://members?member=Code%20Reviewer"), false);
+    assert.equal(h.pending(), "/members?member=Code%20Reviewer");
+    assert.equal(h.navigateReady(), true);
+    assert.deepEqual(calls, ["/members?member=Code%20Reviewer"]);
+    assert.equal(h.pending(), null);
+  });
+
   it("an acked document that cannot take the route keeps the link held", () => {
     // e.g. the ack came from a page that is not the dashboard origin.
     const accepts = { value: false };
@@ -112,6 +123,44 @@ describe("createDeepLinkHandler", () => {
     assert.equal(logs.length, 1);
     assert.match(logs[0], /unknown query parameter/);
     assert.ok(!logs[0].includes("SECRETVALUE"));
+  });
+
+  it("an applied link logs its route kind and nothing the link carried", () => {
+    const links = [
+      ["kirocrew://", "bare"],
+      ["kirocrew://chat?sid=cos-quick-chat", "chat"],
+      ["kirocrew://chat?crew=lab-box&sid=chat-3-1785870239", "chat"],
+      ["kirocrew://apps/detail/keeb-crew", "apps"],
+      ["kirocrew://remote-crew/add?host=devbox&user=pat&port=5480&name=Lab", "settings"],
+      ["kirocrew://members?member=Code%20Reviewer", "members"],
+    ];
+    for (const [url, kind] of links) {
+      const logs = [];
+      const h = createDeepLinkHandler({ deliver: fakeDeliver().fn, log: (m) => logs.push(m) });
+      h.navigateReady();
+      assert.equal(h.handleUrl(url), true, url);
+      assert.deepEqual(logs, [`deep link: applied route kind=${kind}`], url);
+    }
+  });
+
+  it("a held link logs the hold, then the applied line once the dashboard acks", () => {
+    const logs = [];
+    const h = createDeepLinkHandler({ deliver: fakeDeliver().fn, log: (m) => logs.push(m) });
+    h.handleUrl("kirocrew://chat?sid=held");
+    assert.deepEqual(logs, ['deep link: dashboard not ready, holding route "/chat?sid=held"']);
+    h.navigateReady();
+    assert.deepEqual(logs.slice(1), ["deep link: applied route kind=chat"]);
+  });
+
+  it("a link no window took writes no applied line", () => {
+    const logs = [];
+    const h = createDeepLinkHandler({ deliver: fakeDeliver({ value: false }).fn, log: (m) => logs.push(m) });
+    h.navigateReady();
+    assert.equal(h.handleUrl("kirocrew://"), false);
+    assert.deepEqual(logs, []);
+    h.handleUrl("kirocrew://chat?sid=c");
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /holding route/);
   });
 
   it("handleArgv ignores an argv without a link", () => {
@@ -251,7 +300,7 @@ describe("installDeepLinks", () => {
 
 describe("main.js wiring", () => {
   // LF whatever the checkout's core.autocrlf: the "\n}\n" needle below would miss on CRLF.
-  const main = fs.readFileSync(path.join(__dirname, "..", "main.js"), "utf8").replace(/\r\n/g, "\n");
+  const main = readSource(path.join(__dirname, "..", "main.js"), "utf8").replace(/\r\n/g, "\n");
 
   it("routes a second-instance argv through the handler and keeps the show-window fallback", () => {
     // The registration lives in main.js so the GPU-policy ordering tests keep
@@ -283,7 +332,7 @@ describe("main.js wiring", () => {
     assert.match(body, /hostsDashboard\(wc, BACKEND_URL\)/);
     assert.doesNotMatch(body, /https\?/, "no second URL-shape readiness test");
     assert.doesNotMatch(main, /did-finish-load[\s\S]{0,200}flushPending/, "the ack, not did-finish-load, releases a held link");
-    const lifecycle = fs.readFileSync(path.join(__dirname, "..", "window-lifecycle.js"), "utf8");
+    const lifecycle = readSource(path.join(__dirname, "..", "window-lifecycle.js"), "utf8");
     assert.doesNotMatch(lifecycle, /openDashboardRoute/);
   });
 });

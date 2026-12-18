@@ -6,7 +6,7 @@
 > approach — so a reviewer can understand the delta at a glance, and so the fork
 > can be re-based on future upstream pulls without re-deriving intent.
 >
-> **Branch:** `main` · **Fork base:** upstream commit `bdc652697` (synced 2026-11-20;
+> **Branch:** `main` · **Fork base:** upstream commit `ea6a84dc1` (synced 2026-12-15;
 > originally forked at `64f3b5811`). Every upstream sync is recorded in §9.
 
 ---
@@ -323,6 +323,35 @@ parity and logo-glyph tests, and record the entry below.
 - **Other fallout:** <behavior changes, renamed APIs, new specs to read>.
 - **Verified:** <tests/builds run and results>. **Not run:** <what and why>.
 ```
+
+### 2026-12-15 — `ea6a84dc1` (branch `sync/upstream-2026-12-15`)
+- **Range:** `bdc652697..ea6a84dc1`, 6684 upstream commits. CCrew side had 2
+  commits since the previous sync, both docs only (`f07d965fb` and
+  `449ac0873` record the disabled fork workflows in §10).
+- **Conflicts:** 2 files, no relocations; both were import lists, resolved by
+  keeping both sides. `src/kiro_crew/acp/launch.py`: kept
+  `ACP_BACKENDS_SKIP_CREW_SEATBELT_MACOS` beside upstream's new
+  `KIROCREW_SPAWN_INSTANCE_ENV`. `src/kiro_crew/acp_backends.py`: kept the
+  seatbelt re-export beside upstream's new `ACP_BACKENDS_SPAWN_CALL_RECEIPTS`.
+- **Other fallout:** the logo tint on `railChrome.tsx` and `shellHeader.tsx`
+  merged cleanly this time (`ccrew-logo-tint` still present on both
+  `PackLoaderImage` lines). `isCCrewBuild()` guard, `ccrewAppName()` /
+  `com.ccrew.app`, the `skip_crew_seatbelt_macos` plumbing in `sandbox_spawn.py`
+  / `sandbox_wrap.py`, and its `HARNESS_EXEMPT_SETS` entry all intact.
+  `packaging/build-desktop.sh` is 1973 lines (upstream grew it).
+  `website/node_modules` was stale: `tsc -b` failed on missing
+  `@silurus/ooxml*` and `@cosmos.gl/graph` until `npm ci`.
+- **Verified:** black/isort/flake8 and `py_compile` on the 2 conflicted `.py`
+  files; harness parity script (113 sets classified, 6 pending); `npm ci`,
+  `tsc -b`, `npm run build`, `i18n:check`; Electron `npm test` 4658/4676
+  (the same 3 known failures: 2 `packaging.test.js` CCrew-identity cases, 1
+  `gateway-shim-tree-kill` `ps` sandbox).
+- **Not run:** `test/test_harness_parity.py` and backend pytest (`.venv` is
+  broken: Homebrew replaced Python 3.14 with 3.15, so recreate it before the
+  next sync), vitest, `mypy --platform linux`, a live Claude turn.
+- **Desktop build:** `UNIVERSAL=0 CCREW=1 CCREW_ALLOW_UNAUTH_VOICE=1 bash
+  packaging/build-desktop.sh` succeeded (arm64 `.dmg` and `.zip`, 0.17.0).
+  Not installed or launched.
 
 ### 2026-11-20 — `bdc652697` (branch `sync/upstream-2026-11-20`)
 - **Range:** `73e3275d9..bdc652697`, 2932 upstream commits. Stacked on the

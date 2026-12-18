@@ -26,6 +26,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from redaction_structured_cases import jwt
 
 from kiro_crew.browser_harness import change_report, ops
 from kiro_crew.browser_harness.supervisor import HelperError
@@ -499,7 +500,7 @@ def test_the_route_budget_counts_the_report_only_while_it_is_on() -> None:
     assert browser_ops._op_budget("click", off) == plain
     assert browser_ops._op_budget("hover", on) == plain
     assert browser_ops._op_budget("navigate", on) == budgets.SLOW_OP_TIMEOUT_S + (
-        budgets.DECISION_HEADROOM_S
+        budgets.DECISION_HEADROOM_S + budgets.SIGN_IN_WORST_S
     )
     for op in ops.REPORT_OPS:
         assert browser_ops._op_budget(op, on) == plain + budgets.CHANGE_REPORT_S
@@ -660,6 +661,16 @@ def test_every_secret_token_format_split_by_white_space_is_left_out(row: Any) ->
         f"Your key {token[:cut]} {token[cut:]} is ready",
     ):
         assert change_report.clean(text, change_report.TEXT_CAP) == "", text
+
+
+def test_a_split_token_glued_to_a_web_token_is_left_out() -> None:
+    """Shown, the line would hold both pieces of the key and the web token glued to the second."""
+    [row] = [r for r in _secret_token_rows() if r["id"] == "openai.project_key"]
+    token = _row_token(row)
+    prefix = row["prefixes"][0]
+    cut = len(prefix) + (len(token) - len(prefix)) // 2
+    text = f"Your key {token[:cut]} {token[cut:]}{jwt()} is ready"
+    assert change_report.clean(text, change_report.TEXT_CAP) == ""
 
 
 def test_a_hostile_census_cannot_grow_the_report() -> None:
