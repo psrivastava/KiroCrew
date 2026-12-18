@@ -498,6 +498,10 @@ red.
 | Nightly Build | Scheduled daily; failed 6+ days running. The `Platform Tests / Backend Tests (macOS)` shards hit `test_ci_linux_packaging_filter.py::test_every_module_the_listed_entries_load_triggers_the_lane` (the `ci.yml` linux_packaging filter does not cover `website/electron/ccrew-identity.js`) and a macOS peer-identity canary that is skipped or not collected. Both are upstream test/CI mismatches, and `ci.yml` is off on the fork |
 | OTA Update Test (macOS) | Scheduled daily; failed 6+ days running. All four matrix jobs fail at "Assert the bundle actually swapped": the installed bundle never reports the new version within the polling window (150 x 2 s) on the hosted macOS runner |
 | Add Contributor | Scheduled daily; failed 6+ days running. "Hand the branch to a human when Actions may not open the PR" and "Surface failure as an issue" fail because the fork's Actions cannot open PRs |
+| Ship Report | Scheduled daily; fails every run. Needs the `SLACK_WEBHOOK_URL` secret, which the fork does not have |
+| Production Dependency Vulnerability Gate | Scheduled daily; fails closed because a waiver in the repo expired on 2026-12-15. Upstream owns the waiver list |
+| Connections L0 Static Metadata Probe | Scheduled daily; fails every run with exit 1 while its own report shows `failed_count: 0`. Cause not found |
+| Scheduled Failure Watch | Only reports on the scheduled jobs above, so it adds a second failure email for each |
 
 **Left enabled:** the `Fork …` variants (Fork UX Review, Fork Security Scope Review, Fork Opus 5.5 Review, …), which are upstream's fork-aware counterparts, plus the checks below that run on GitHub-hosted runners: PR Policy,
 PR Hygiene, Dependency License Gate, Crew Image Build, Denial Differential,
